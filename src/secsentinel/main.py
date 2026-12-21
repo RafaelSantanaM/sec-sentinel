@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     """
-    DEFESA CONTRA VAZAMENTO DE STACK TRACE (CWE-209 / OWASP A05:2021):
+    DEFESA CONTRA VAZAMENTO DE STACK TRACE (CWE-209 / OWASP A02:2025 / A10:2025):
     Registra a exceção detalhada apenas nos logs internos do servidor e retorna
     uma mensagem genérica e segura ao cliente HTTP, jamais expondo caminhos de
     arquivos, versões de bibliotecas, queries SQL ou variáveis locais.

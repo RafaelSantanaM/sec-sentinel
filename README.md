@@ -67,10 +67,10 @@ flowchart LR
 ## 🔬 Os 3 Motores de Segurança e o Motor de Risco
 
 ### 1. Motor de Detecção de Credenciais (`scanners/secrets/engine.py`)
-- **Assinaturas Determinísticas (Regex):** Detecta AWS Access Keys (`AKIA...`), GitHub Personal/Fine-Grained Tokens (`ghp_...`, `github_pat_...`), Slack Tokens, Stripe Live Keys e blocos de chaves privadas (`RSA`/`OPENSSH`/`EC`).
-- **Análise Matemática de Entropia de Shannon ($H(X)$):** Calcula a incerteza informacional em bits por caractere para identificar segredos genéricos de alta aleatoriedade que não possuem prefixo fixo:
+- **Assinaturas Determinísticas 2026 (Regex *ReDoS-safe*):** Detecta AWS Access Keys (`AKIA...`), GitHub Classic e Fine-Grained Tokens (`ghp_...`, `github_pat_...`), chaves de IA (**OpenAI** `sk-proj-`/`sk-svcacct-`/`sk-admin-`/legado `T3BlbkFJ`, **Anthropic** `sk-ant-api03-`, **Google/Gemini** `AIza...`, **Hugging Face** `hf_...`), tokens de pacotes (**PyPI** `pypi-...`, **npm** `npm_...`), **URIs de Banco/Cache** com senha embutida (`postgres`, `mysql`, `mongodb`, `redis`/`rediss`, ignorando placeholders conhecidos), Slack Tokens, Stripe Live Keys e blocos de chaves privadas (`RSA`/`OPENSSH`/`EC`).
+- **Análise Matemática de Entropia de Shannon ($H(X)$):** Calcula a incerteza informacional em bits por caractere para identificar segredos genéricos de alta aleatoriedade em atribuições Python/YAML/`.env` e pares chave-valor **JSON / `mcp.json`** (ex: `"BRAVE_API_KEY"`, `"AUTH_TOKEN"`, `"DATABASE_PASSWORD"`):
   $$H(X) = -\sum P(x_i) \log_2 P(x_i)$$
-- **Zero-Trust Redaction (`redact_secret`):** O segredo capturado é mascarado imediatamente em memória (`AKIA****MPLE`) antes de instanciar o objeto `RawFinding`, garantindo que o banco de dados e os logs jamais se tornem um repositório de credenciais vazadas.
+- **Zero-Trust Redaction (`redact_secret`):** O segredo capturado (incluindo senhas embutidas em URIs de banco) é mascarado imediatamente em memória (`AKIA****MPLE`) antes de instanciar o objeto `RawFinding`, garantindo que o banco de dados, o CLI e os logs jamais se tornem um repositório de credenciais vazadas.
 
 ### 2. Motor SAST via Abstract Syntax Tree (`scanners/sast/engine.py`)
 - Analisa código Python convertendo-o em uma **Árvore Sintática Abstrata (`ast.parse`)** sem jamais executar o código não confiável:
@@ -83,7 +83,7 @@ flowchart LR
 ### 3. Motor Mini-DAST / API Prober (`scanners/dast/engine.py`)
 - Audita endpoints HTTP/HTTPS em execução usando `httpx.AsyncClient` com `follow_redirects=False`:
   - **Prevenção de DNS Rebinding Anti-SSRF (`validate_target_dns_against_ssrf`):** Resolve o DNS via `socket.getaddrinfo()` antes da conexão HTTP e bloqueia qualquer domínio que resolva para IPs privados (RFC 1918), loopback (`127.0.0.1`, `::1`) ou Cloud Metadata (`169.254.169.254`).
-  - **Auditoria de Security Headers:** Verifica `Strict-Transport-Security` (HSTS), `Content-Security-Policy` (CSP), `X-Content-Type-Options: nosniff` e vazamento de versões no banner `Server`.
+  - **Auditoria de Security Headers:** Verifica `Strict-Transport-Security` (HSTS), `Content-Security-Policy` (CSP), `X-Content-Type-Options: nosniff`, vazamento de versões no banner `Server` (`DAST-HDR-004`) e vazamento de tecnologia no header `X-Powered-By` (`DAST-HDR-005`).
   - **Auditoria Ativa de CORS:** Envia cabeçalho `Origin` controlado para detectar reflexão arbitrária combinada com `Access-Control-Allow-Credentials: true` (**CVSS 9.1 - CRITICAL**).
   - **Sonda de Bypass JWT `alg: none`:** Testa se endpoints protegidos (`401/403`) aceitam tokens JWT forjados sem assinatura criptográfica (**CVSS 9.8 - CRITICAL**).
 
@@ -93,17 +93,35 @@ flowchart LR
 
 ---
 
+## 💻 CLI Offline (`scan-dir` — Dogfooding sem `.env`)
+
+O módulo `secsentinel.scanners.local_scanner` e o subcomando `scan-dir` em `secsentinel.cli` executam varredura local (**Secrets + SAST Python AST**) sem exigir `.env`, `JWT_SECRET_KEY`, PostgreSQL ou Redis. A travessia não segue symlinks (`followlinks=False`), valida contenção no diretório alvo, ignora arquivos binários e aplica limite de **512 KB** por arquivo.
+
+```bash
+# Varredura legível no terminal (retorna exit code 1 se veredito == BLOCK)
+python -m secsentinel.cli scan-dir .
+
+# Saída estruturada em JSON ignorando testes e falhando a partir de WARN
+python -m secsentinel.cli scan-dir . --format json --exclude tests --fail-on warn
+
+# Modo apenas relatório (sempre exit code 0 quando o diretório é válido)
+python -m secsentinel.cli scan-dir ./src --fail-on none
+```
+
+---
+
 ## 🔒 Defesa em Profundidade da Própria Plataforma (Self-Hardening)
 
 | Camada | Ameaça Mitigada (OWASP / CWE) | Implementação no SecSentinel |
 | :--- | :--- | :--- |
-| **Configuração** | Fail-Open / Vazamento de Secrets em Logs | `pydantic-settings` com `SecretStr` e validação *Fail-Fast* (recusa chaves JWT < 32 bytes ou `DEBUG=True` em produção). |
-| **Autenticação** | Brute-Force, GPU Cracking & JWT Forgery | Hashing **Argon2id** (`pwdlib`), JWT com claims `jti`/`type`/`role` estritos, bloqueio de `alg: none` e proteção contra *Token Type Confusion*. |
+| **Configuração** | Fail-Open / Vazamento de Secrets em Logs (`OWASP A02:2025`) | `pydantic-settings` com `SecretStr` e validação *Fail-Fast* (recusa chaves JWT < 32 bytes ou `DEBUG=True` em produção). |
+| **Seed Demonstrativo** | Credenciais Padrão em Produção (`CWE-1392` / `OWASP A07:2025`) | `seed_demo_data()` aborta com `RuntimeError` fora de `development` ou `testing`. |
+| **Autenticação** | Brute-Force, GPU Cracking & JWT Forgery (`OWASP A07:2025`) | Hashing **Argon2id** (`pwdlib`), JWT com claims `jti`/`type`/`role` estritos, bloqueio de `alg: none` e proteção contra *Token Type Confusion*. |
 | **Autorização** | BOLA / IDOR (OWASP API1:2023) | Chaves primárias `UUIDv4` + validação de propriedade no `ScanService` (`DEVELOPER` só acessa seus próprios scans; `AUDITOR`/`ADMIN` possuem visão global). |
 | **Fila & Workers** | Pickle Deserialization RCE & Container Breakout | Celery travado exclusivamente em `accept_content=["json"]` e Dockerfile multi-stage rodando sob usuário Linux sem privilégios (`UID 10001`). |
 | **Rede & Entrada** | Server-Side Request Forgery (SSRF - API7:2023) | Dupla camada Anti-SSRF: validação de URL/IP no schema Pydantic + validação de resolução DNS anti-rebinding no DAST. |
 | **Observabilidade** | Falsos Positivos em Load Balancers | Separação entre Liveness (`/health`) e Readiness ativa (`/healthz` e `/ready`) que testa `SELECT 1` no PostgreSQL e `PING` no Redis com medição de latência. |
-| **Tratamento de Erros** | Stack Trace Disclosure (CWE-209) | `unhandled_exception_handler` global que registra o traceback apenas nos logs internos e retorna resposta HTTP 500 sanitizada. |
+| **Tratamento de Erros** | Stack Trace Disclosure (`CWE-209` / `OWASP A02:2025` / `A10:2025`) | `unhandled_exception_handler` global que registra o traceback apenas nos logs internos e retorna resposta HTTP 500 sanitizada. |
 
 ---
 
