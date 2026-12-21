@@ -8,6 +8,8 @@ import httpx
 
 from secsentinel.models.finding import ScannerCategory, SeverityLevel
 from secsentinel.scanners.base import RawFinding
+from secsentinel.scanners.sanitize import sanitize_terminal_text
+from secsentinel.scanners.secrets.engine import redact_secrets_in_text
 
 EVIL_ORIGIN = "https://evil-attacker.secsentinel.invalid"
 
@@ -77,7 +79,7 @@ class APIProber:
     """
     Motor Mini-DAST para auditoria ativa de endpoints de API:
     1. Validação Anti-SSRF por DNS e bloqueio de redirecionamentos (follow_redirects=False).
-    2. Checagem de Security Headers (HSTS, CSP, X-Content-Type-Options, Server Banner Leak).
+    2. Checagem de Security Headers (HSTS, CSP, X-Content-Type-Options, Server, X-Powered-By).
     3. Auditoria de CORS Misconfiguration (reflexão de origem arbitrária + credentials).
     4. Sonda de vulnerabilidade JWT 'alg: none'.
     """
@@ -183,9 +185,12 @@ class APIProber:
                 )
             )
 
-        # 4. Exposição de Versão no Banner 'Server' / 'X-Powered-By'
+        # 4. Exposição de Versão no Banner 'Server'
         server_banner = headers.get("server", "")
         if any(char.isdigit() for char in server_banner):
+            safe_server = redact_secrets_in_text(
+                sanitize_terminal_text(server_banner, max_len=200)
+            )
             results.append(
                 RawFinding(
                     category=ScannerCategory.DAST,
@@ -193,10 +198,34 @@ class APIProber:
                     cvss_score=2.0,
                     title="[DAST-HDR-004] Vazamento de Versão no Header 'Server'",
                     description=(
-                        f"O cabeçalho 'Server: {server_banner}' expõe a versão exata da "
+                        f"O cabeçalho 'Server: {safe_server}' expõe a versão exata da "
                         "tecnologia, facilitando busca por CVEs conhecidas."
                     ),
                     remediation="Oculte os tokens de versão no servidor web ou API Gateway.",
+                    file_path=target_url,
+                )
+            )
+
+        # 5. Vazamento de Tecnologia no Header 'X-Powered-By'
+        x_powered_by = headers.get("x-powered-by", "").strip()
+        if x_powered_by:
+            safe_powered_by = redact_secrets_in_text(
+                sanitize_terminal_text(x_powered_by, max_len=200)
+            )
+            results.append(
+                RawFinding(
+                    category=ScannerCategory.DAST,
+                    severity=SeverityLevel.INFO,
+                    cvss_score=2.0,
+                    title="[DAST-HDR-005] Vazamento de Tecnologia no Header 'X-Powered-By'",
+                    description=(
+                        f"O cabeçalho 'X-Powered-By: {safe_powered_by}' expõe a tecnologia "
+                        "do backend, facilitando reconhecimento e busca por CVEs."
+                    ),
+                    remediation=(
+                        "Remova ou desabilite o cabeçalho 'X-Powered-By' na aplicação, "
+                        "servidor web ou API Gateway."
+                    ),
                     file_path=target_url,
                 )
             )
