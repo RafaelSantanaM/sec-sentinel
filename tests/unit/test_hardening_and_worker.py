@@ -179,6 +179,8 @@ def test_seed_demo_data_and_onboarding_banner(
     async def fake_get_scan_by_id(self: object, scan_id: UUID) -> Scan | None:
         return None
 
+    monkeypatch.setenv("ENVIRONMENT", "testing")
+    monkeypatch.setattr(seed.settings, "ENVIRONMENT", "testing")
     monkeypatch.setattr(seed, "AsyncSessionLocal", lambda: FakeSessionContext())
     monkeypatch.setattr(seed, "engine", DummyEngine())
     monkeypatch.setattr(
@@ -400,3 +402,115 @@ def test_celery_worker_task_marks_failed_with_sanitized_error_on_exception(
     assert "10.0.0.9" not in stored_scan.error_message
     assert "Traceback" not in stored_scan.error_message
     assert dispose_called is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_env",
+    [None, "", "production", "PRODUCTION", "staging", "STAGING"],
+)
+async def test_seed_demo_data_rejects_missing_or_non_dev_env(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_env: str | None,
+) -> None:
+    """RT-01: exige ENVIRONMENT explícito em os.environ e bloqueia staging/production/vazio."""
+    from secsentinel import seed
+
+    if raw_env is None:
+        monkeypatch.delenv("ENVIRONMENT", raising=False)
+    else:
+        monkeypatch.setenv("ENVIRONMENT", raw_env)
+    with pytest.raises(RuntimeError, match="SECURITY VIOLATION"):
+        await seed.seed_demo_data()
+
+
+@pytest.mark.asyncio
+async def test_seed_demo_data_rejects_mismatch_with_settings_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RT-01: falha fechada se settings.ENVIRONMENT estiver em produção mesmo com env de teste."""
+    from secsentinel import seed
+
+    monkeypatch.setenv("ENVIRONMENT", "testing")
+    monkeypatch.setattr(seed.settings, "ENVIRONMENT", "production")
+    with pytest.raises(RuntimeError, match="SECURITY VIOLATION"):
+        await seed.seed_demo_data()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env", ["dev", "development", "test"])
+async def test_seed_demo_data_allows_dev_envs_and_disposes_only_owned_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    env: str,
+) -> None:
+    """RT-01: aceita dev/development/test e chama engine.dispose() só sem session_factory."""
+    from secsentinel import seed
+    from secsentinel.models.user import User, UserRole
+
+    class FakeSession:
+        def add(self, _obj: object) -> None:
+            return None
+
+        def add_all(self, _objs: Sequence[object]) -> None:
+            return None
+
+        async def flush(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+    class FakeSessionContext:
+        async def __aenter__(self) -> FakeSession:
+            return FakeSession()
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    dispose_calls = 0
+
+    class DummyEngine:
+        async def dispose(self) -> None:
+            nonlocal dispose_calls
+            dispose_calls += 1
+
+    async def fake_get_by_email(self: object, email: str) -> User | None:
+        return User(
+            id=uuid4(),
+            email=email,
+            hashed_password="x",
+            role=UserRole.ADMIN,
+            is_active=True,
+        )
+
+    async def fake_get_scan_by_id(self: object, _scan_id: UUID) -> Scan | None:
+        return Scan(
+            id=seed.DEMO_SCAN_ID,
+            target="https://example.com",
+            scan_type=ScanType.FULL_AUDIT,
+            status=ScanStatus.COMPLETED,
+            triggered_by_id=uuid4(),
+            risk_score=0.0,
+        )
+
+    monkeypatch.setenv("ENVIRONMENT", env)
+    monkeypatch.setattr(seed.settings, "ENVIRONMENT", "testing")
+    monkeypatch.setattr(seed, "AsyncSessionLocal", lambda: FakeSessionContext())
+    monkeypatch.setattr(seed, "engine", DummyEngine())
+    monkeypatch.setattr(
+        "secsentinel.repositories.user_repo.UserRepository.get_by_email",
+        fake_get_by_email,
+    )
+    monkeypatch.setattr(
+        "secsentinel.repositories.scan_repo.ScanRepository.get_by_id",
+        fake_get_scan_by_id,
+    )
+
+    await seed.seed_demo_data()
+    assert dispose_calls == 1
+
+    def custom_factory() -> FakeSessionContext:
+        return FakeSessionContext()
+
+    await seed.seed_demo_data(session_factory=custom_factory)  # type: ignore[arg-type]
+    assert dispose_calls == 1
