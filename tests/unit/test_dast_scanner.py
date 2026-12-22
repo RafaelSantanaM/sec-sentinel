@@ -107,3 +107,75 @@ async def test_dast_hardened_api_returns_zero_findings() -> None:
     findings = await prober.probe_endpoint("https://secure-api.secsentinel.io/v1/data")
 
     assert findings == []
+
+
+@pytest.mark.asyncio
+async def test_dast_detects_x_powered_by_header() -> None:
+    """Detecta vazamento de tecnologia via header 'X-Powered-By' (DAST-HDR-005)."""
+
+    def powered_by_handler(_request: httpx.Request) -> httpx.Response:
+        headers = {
+            "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+            "Server": "SecSentinel-Gateway",
+            "X-Powered-By": "Express",
+            "Access-Control-Allow-Origin": "https://app.secsentinel.io",
+        }
+        return httpx.Response(200, json={"status": "ok"}, headers=headers)
+
+    prober = APIProber(
+        transport=httpx.MockTransport(powered_by_handler),
+        skip_dns_resolution=True,
+    )
+    findings = await prober.probe_endpoint("https://api.example.com/v1/info")
+
+    assert len(findings) == 1
+    finding = findings[0]
+    assert "DAST-HDR-005" in finding.title
+    assert finding.category == ScannerCategory.DAST
+    assert finding.severity == SeverityLevel.INFO
+    assert finding.cvss_score == 2.0
+    assert "Express" in finding.description
+    assert "X-Powered-By" in finding.remediation
+
+
+@pytest.mark.asyncio
+async def test_dast_sanitizes_ansi_crlf_bidi_and_redacts_secrets_in_headers() -> None:
+    """RT-14: remove ANSI/CRLF/bidi e mascara segredos em 'Server' e 'X-Powered-By'."""
+    openai_proj = "sk-" + "proj-" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4"
+    db_pass = "Sup3rR3alDbK9zQ2mX"
+
+    def leaky_banner_handler(_request: httpx.Request) -> httpx.Response:
+        headers = httpx.Headers(
+            [
+                (b"strict-transport-security", b"max-age=63072000; includeSubDomains; preload"),
+                (b"x-content-type-options", b"nosniff"),
+                (b"content-security-policy", b"default-src 'none'; frame-ancestors 'none'"),
+                (b"server", f"nginx/1.25.3\x1b[31m\r\n\u202e {openai_proj}".encode()),
+                (
+                    b"x-powered-by",
+                    f"Express\x1b]0;pwn\x07\u202e postgres://app:{db_pass}@db/app".encode(),
+                ),
+                (b"access-control-allow-origin", b"https://app.secsentinel.io"),
+            ],
+            encoding="utf-8",
+        )
+        return httpx.Response(200, json={"status": "ok"}, headers=headers)
+
+    prober = APIProber(
+        transport=httpx.MockTransport(leaky_banner_handler),
+        skip_dns_resolution=True,
+    )
+    findings = await prober.probe_endpoint("https://api.example.com/v1/info")
+
+    assert len(findings) == 2
+    by_rule = {f.title.split("]")[0]: f for f in findings}
+    server_desc = by_rule["[DAST-HDR-004"].description
+    powered_desc = by_rule["[DAST-HDR-005"].description
+
+    assert "nginx/1.25.3" in server_desc
+    assert "Express" in powered_desc
+    for desc in (server_desc, powered_desc):
+        for bad in ("\x1b", "\r", "\n", "\x07", "\u202e", openai_proj, db_pass):
+            assert bad not in desc
