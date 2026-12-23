@@ -117,10 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
+def _run_command(args: argparse.Namespace) -> int:
     if args.command == "create-admin":
         from pydantic import ValidationError
 
@@ -138,6 +135,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         except UserAlreadyExistsError as exc:
             sys.stderr.write(f"Erro ao criar administrador: {exc}\n")
             return 1
+        except (KeyboardInterrupt, EOFError):
+            raise
+        except Exception:
+            sys.stderr.write("Erro: falha ao criar o usuário administrador.\n")
+            return 1
 
         sys.stdout.write(f"Administrador criado com sucesso: {user.email} (role={user.role})\n")
         return 0
@@ -146,14 +148,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             result = scan_directory(Path(args.path), exclude_patterns=args.exclude)
         except ValueError as exc:
-            sys.stderr.write(f"Erro ao executar scan-dir: {exc}\n")
+            sys.stderr.write(f"Erro ao executar scan-dir: {sanitize_terminal_text(str(exc))}\n")
             return 1
 
+        if args.exclude and result.files_scanned == 0:
+            sys.stderr.write("Aviso: nenhum arquivo analisado após aplicar filtros --exclude.\n")
         output = format_scan_json(result) if args.format == "json" else format_scan_text(result)
         sys.stdout.write(f"{output}\n")
         return 1 if _should_fail(result.assessment.verdict, args.fail_on) else 0
 
     return 1
+
+
+def _format_os_error(exc: OSError) -> str:
+    if isinstance(exc, PermissionError):
+        return "Erro: permissão negada ao acessar o caminho alvo.\n"
+    if isinstance(exc, FileNotFoundError):
+        return "Erro: caminho alvo não encontrado.\n"
+    return "Erro: não foi possível acessar o caminho alvo.\n"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return _run_command(args)
+    except KeyboardInterrupt:
+        sys.stderr.write("Operação interrompida pelo usuário.\n")
+        return 130
+    except EOFError:
+        sys.stderr.write("Entrada encerrada inesperadamente.\n")
+        return 1
+    except OSError as exc:
+        sys.stderr.write(_format_os_error(exc))
+        return 1
 
 
 if __name__ == "__main__":
