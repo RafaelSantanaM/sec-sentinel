@@ -76,6 +76,8 @@ class ScanRepository:
                 description=raw.description,
                 file_path=raw.file_path,
                 line_number=raw.line_number,
+                cwe_id=raw.cwe_id,
+                owasp_category=raw.owasp_category,
                 remediation=raw.remediation,
             )
             self._session.add(finding_model)

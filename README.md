@@ -73,12 +73,19 @@ flowchart LR
 - **Zero-Trust Redaction (`redact_secret`):** O segredo capturado (incluindo senhas embutidas em URIs de banco) é mascarado imediatamente em memória (`AKIA****MPLE`) antes de instanciar o objeto `RawFinding`, garantindo que o banco de dados, o CLI e os logs jamais se tornem um repositório de credenciais vazadas.
 
 ### 2. Motor SAST via Abstract Syntax Tree (`scanners/sast/engine.py`)
-- Analisa código Python convertendo-o em uma **Árvore Sintática Abstrata (`ast.parse`)** sem jamais executar o código não confiável:
-  - **`SAST-RCE-001` (CWE-95):** Uso de `eval()` ou `exec()`.
-  - **`SAST-CMD-001` (CWE-78):** Execução de comandos via `os.system()`, `os.popen()` ou `subprocess.*(..., shell=True)`.
-  - **`SAST-SQLI-001` (CWE-89):** Construção dinâmica de queries SQL via `f-strings` (`ast.JoinedStr`), concatenação (`+`) ou `.format()` dentro de `.execute()`.
-  - **`SAST-DESER-001` (CWE-502):** Deserialização arbitrária via `pickle.loads()` ou `yaml.load()` sem `SafeLoader`.
-  - **`SAST-CRYPTO-001` (CWE-328):** Uso de algoritmos de hash criptograficamente quebrados (`hashlib.md5`, `hashlib.sha1`).
+- Analisa código Python convertendo-o em uma **Árvore Sintática Abstrata (`ast.parse`)** sem jamais executar o código não confiável, com resolução de aliases de import, isolamento de escopo por função/classe, rastreamento de handles/taint de LLMs e supressão `# nosec` / `# secsentinel:ignore` baseada em `tokenize.COMMENT` (imune a strings literais):
+  - **`SAST-EXEC-001` (`CWE-95` / `A05:2025`):** Uso de `eval()` ou `exec()`.
+  - **`SAST-CMD-001` / `SAST-CMD-002` (`CWE-78` / `A05:2025`):** Execução de comandos via `os.system()`, `os.popen()` ou `subprocess.*(..., shell=True)`.
+  - **`SAST-SQLI-001` (`CWE-89` / `A05:2025`):** Construção dinâmica de queries SQL via `f-strings` (`ast.JoinedStr`), concatenação (`+`/`%`) ou `.format()` em atribuições ou `.execute()`/`.executemany()`/`.raw()`.
+  - **`SAST-DESER-001` / `SAST-DESER-002` (`CWE-502` / `A08:2025`):** Deserialização arbitrária via `pickle`/`marshal` ou `yaml.load()` sem `SafeLoader`.
+  - **`SAST-CRYPTO-001` (`CWE-328` / `A04:2025`):** Uso de algoritmos de hash criptograficamente quebrados (`hashlib.md5`, `hashlib.sha1`).
+  - **`SAST-XSS-001` (`CWE-79` / `A05:2025`):** `jinja2.Environment()` sem `autoescape` ou com `autoescape=False`; `markupsafe.Markup()` / `flask.Markup()` com expressão dinâmica.
+  - **`SAST-SSTI-001` (`CWE-1336` / `A05:2025`):** `jinja2.Template()` ou `flask.render_template_string()` com entrada não constante.
+  - **`SAST-ERR-001` (`CWE-755` / `A10:2025`):** `except:` nu ou amplo (`Exception`/`BaseException`) contendo apenas `pass` e/ou `...`.
+  - **`SAST-PATH-001` (`CWE-22` / `A01:2025`):** Extração `tarfile` sem `filter="data"`/`tarfile.data_filter` (TarSlip) e `zipfile.ZipFile.extractall()` (ZipSlip).
+  - **`SAST-TLS-001` (`CWE-295` / `A04:2025`):** `verify=False` em `requests`/`httpx`/sessões rastreadas, `ssl._create_unverified_context()`, `.check_hostname = False` e `.verify_mode = ssl.CERT_NONE`.
+  - **`SAST-LLM-001` (`CWE-94` / `LLM10:2026 / ASI05:2026`):** Saída não confiável de LLMs (`openai`, `anthropic`, `google.genai`, `langchain_*`, `litellm`) fluindo para `eval`/`exec`, `os.system`/`os.popen`, `subprocess.*` (inclusive `shell=False`) ou `.execute`/`.executemany`/`.raw`.
+- **Taxonomia Estruturada:** Todos os achados de Secrets, SAST e DAST expõem os campos opcionais `cwe_id` e `owasp_category` em `RawFinding`, no banco PostgreSQL (`findings`), nos endpoints REST (`FindingRead` / `ScanExecutiveReport`) e na CLI offline (`--format json` e linha `Taxonomia :` no formato texto).
 
 ### 3. Motor Mini-DAST / API Prober (`scanners/dast/engine.py`)
 - Audita endpoints HTTP/HTTPS em execução usando `httpx.AsyncClient` com `follow_redirects=False`:

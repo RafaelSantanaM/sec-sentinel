@@ -31,6 +31,8 @@ class SecretPatternRule:
     remediation: str
     group_index: int = 1
     check_placeholder: bool = False
+    cwe_id: str = "CWE-798"
+    owasp_category: str = "A04:2025"
 
 
 # Regras compiladas (bounded quantifiers para prevenir ataques de ReDoS)
@@ -139,6 +141,7 @@ KNOWN_SECRET_RULES: tuple[SecretPatternRule, ...] = (
             "Revogue imediatamente o token no PyPI/TestPyPI e migre a publicação para "
             "Trusted Publishers (OIDC) no CI/CD."
         ),
+        owasp_category="A03:2025",
     ),
     SecretPatternRule(
         id="SEC-NPM-001",
@@ -150,6 +153,7 @@ KNOWN_SECRET_RULES: tuple[SecretPatternRule, ...] = (
             "Revogue o token no painel do npm, audite publicações recentes "
             "e utilize provenance/OIDC quando suportado."
         ),
+        owasp_category="A03:2025",
     ),
     SecretPatternRule(
         id="SEC-NPM-002",
@@ -168,6 +172,7 @@ KNOWN_SECRET_RULES: tuple[SecretPatternRule, ...] = (
         ),
         group_index=2,
         check_placeholder=True,
+        owasp_category="A03:2025",
     ),
     SecretPatternRule(
         id="SEC-PEM-001",
@@ -350,6 +355,8 @@ class _DetectedSecret:
     end: int
     secret_value: str
     is_layer1: bool
+    cwe_id: str = "CWE-798"
+    owasp_category: str = "A04:2025"
 
 
 def calculate_shannon_entropy(data: str) -> float:
@@ -597,6 +604,8 @@ class SecretScanner:
                             end=v_end,
                             secret_value=secret_val,
                             is_layer1=True,
+                            cwe_id=rule.cwe_id,
+                            owasp_category=rule.owasp_category,
                         )
                     )
 
@@ -798,6 +807,8 @@ class SecretScanner:
                         remediation=item.remediation,
                         file_path=file_path,
                         line_number=line_idx,
+                        cwe_id=item.cwe_id,
+                        owasp_category=item.owasp_category,
                     )
                 )
 

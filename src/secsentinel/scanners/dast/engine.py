@@ -145,6 +145,8 @@ class APIProber:
                         "includeSubDomains; preload'."
                     ),
                     file_path=target_url,
+                    cwe_id="CWE-319",
+                    owasp_category="A02:2025",
                 )
             )
 
@@ -162,6 +164,8 @@ class APIProber:
                     ),
                     remediation="Configure o header 'X-Content-Type-Options: nosniff'.",
                     file_path=target_url,
+                    cwe_id="CWE-693",
+                    owasp_category="A02:2025",
                 )
             )
 
@@ -182,6 +186,8 @@ class APIProber:
                         "(ex: \"default-src 'none'; frame-ancestors 'none'\")."
                     ),
                     file_path=target_url,
+                    cwe_id="CWE-693",
+                    owasp_category="A02:2025",
                 )
             )
 
@@ -203,6 +209,8 @@ class APIProber:
                     ),
                     remediation="Oculte os tokens de versão no servidor web ou API Gateway.",
                     file_path=target_url,
+                    cwe_id="CWE-200",
+                    owasp_category="A02:2025",
                 )
             )
 
@@ -227,6 +235,8 @@ class APIProber:
                         "servidor web ou API Gateway."
                     ),
                     file_path=target_url,
+                    cwe_id="CWE-200",
+                    owasp_category="A02:2025",
                 )
             )
 
@@ -256,6 +266,8 @@ class APIProber:
                         "confiáveis e jamais reflita origens arbitrárias com credenciais ativas."
                     ),
                     file_path=target_url,
+                    cwe_id="CWE-942",
+                    owasp_category="A01:2025",
                 )
             )
         elif acao in ("*", EVIL_ORIGIN):
@@ -273,6 +285,8 @@ class APIProber:
                         "de frontend autorizados."
                     ),
                     file_path=target_url,
+                    cwe_id="CWE-942",
+                    owasp_category="A01:2025",
                 )
             )
 
@@ -305,5 +319,7 @@ class APIProber:
                     "criptográficos (ex: algorithms=['HS256'] ou ['RS256']) e rejeitar 'none'."
                 ),
                 file_path=target_url,
+                cwe_id="CWE-347",
+                owasp_category="A07:2025",
             )
         return None

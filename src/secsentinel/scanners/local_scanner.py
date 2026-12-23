@@ -1,8 +1,8 @@
 import codecs
-import fnmatch
 import json
 import logging
 import os
+import re
 import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -74,6 +74,13 @@ SPECIAL_FILENAMES: frozenset[str] = frozenset(
     }
 )
 
+_WINDOWS_REPARSE_POINT_ATTR = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+_POSIX_DIR_FD_SUPPORTED = (
+    os.open in os.supports_dir_fd
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+)
+
 
 @dataclass(frozen=True, slots=True)
 class LocalScanResult:
@@ -94,40 +101,172 @@ def _is_eligible_file(file_name: str, suffix: str) -> bool:
     return suffix.lower() in TEXT_EXTENSIONS
 
 
-def _is_excluded(rel_posix: str, parts: tuple[str, ...], patterns: Sequence[str]) -> bool:
-    for pattern in patterns:
-        if fnmatch.fnmatch(rel_posix, pattern):
-            return True
-        if any(fnmatch.fnmatch(part, pattern) for part in parts):
+def _normalize_exclude_pattern(raw_pattern: str) -> tuple[str, bool]:
+    """Normaliza separadores POSIX, `./`, `//` e `/./`, preservando `**/` e barra final."""
+    normalized = raw_pattern.replace("\\", "/")
+    dir_only = normalized.endswith("/")
+    segments: list[str] = []
+    for part in normalized.split("/"):
+        if not part or part == ".":
+            continue
+        segments.append(part)
+    return "/".join(segments), dir_only
+
+
+def _translate_glob_segment(segment: str) -> str:
+    parts: list[str] = []
+    for ch in segment:
+        if ch == "*":
+            parts.append("[^/]*")
+        elif ch == "?":
+            parts.append("[^/]")
+        else:
+            parts.append(re.escape(ch))
+    return "".join(parts)
+
+
+def _compile_segment_glob(pattern: str, *, match_descendants: bool = False) -> re.Pattern[str]:
+    segments = pattern.split("/")
+    regex_parts: list[str] = []
+    for idx, seg in enumerate(segments):
+        is_last = idx == len(segments) - 1
+        if seg == "**":
+            if is_last:
+                if regex_parts:
+                    regex_parts.append("(?:/.*)?")
+                else:
+                    regex_parts.append(".*")
+            else:
+                regex_parts.append("(?:[^/]+/)*")
+        else:
+            if idx > 0 and segments[idx - 1] != "**":
+                regex_parts.append("/")
+            regex_parts.append(_translate_glob_segment(seg))
+    if match_descendants and segments[-1] != "**":
+        regex_parts.append("(?:/.*)?")
+    return re.compile("^" + "".join(regex_parts) + "$")
+
+
+def _is_excluded(rel_posix: str, file_name: str, patterns: Sequence[str]) -> bool:
+    """
+    Aplica exclusão determinística (case-sensitive, POSIX) com glob consciente de segmentos:
+    - Padrão com barra final (`dir/`): exclui o diretório e todos os seus descendentes.
+    - Padrão com `/`: compara exclusivamente contra o caminho relativo completo.
+    - Padrão sem `/`: compara diretório de topo, igualdade exata ou nome do arquivo.
+    """
+    normalized_rel, _ = _normalize_exclude_pattern(rel_posix)
+    for raw_pattern in patterns:
+        pattern, dir_only = _normalize_exclude_pattern(raw_pattern)
+        if not pattern:
+            continue
+        if dir_only:
+            if _compile_segment_glob(pattern, match_descendants=True).fullmatch(normalized_rel):
+                return True
+            continue
+        if "/" in pattern:
+            if _compile_segment_glob(pattern).fullmatch(normalized_rel):
+                return True
+            continue
+        if (
+            normalized_rel == pattern
+            or normalized_rel.startswith(f"{pattern}/")
+            or _compile_segment_glob(pattern).fullmatch(file_name)
+        ):
             return True
     return False
 
 
-def _resolve_contained_file(file_path: Path, root_resolved: Path) -> Path | None:
+def _is_dir_unconditionally_excluded(rel_dir: str, patterns: Sequence[str]) -> bool:
+    """
+    Retorna True somente quando TODOS os arquivos dentro de `rel_dir` estão excluídos.
+    Evita que padrões como `tests/*.py` podam prematuramente subdiretórios como `tests/sub/`.
+    """
+    normalized_dir, _ = _normalize_exclude_pattern(rel_dir)
+    if not normalized_dir:
+        return False
+    for raw_pattern in patterns:
+        pattern, dir_only = _normalize_exclude_pattern(raw_pattern)
+        if not pattern:
+            continue
+        if dir_only:
+            if _compile_segment_glob(pattern, match_descendants=True).fullmatch(normalized_dir):
+                return True
+        elif "/" not in pattern:
+            if "*" not in pattern and "?" not in pattern:
+                if normalized_dir == pattern or normalized_dir.startswith(f"{pattern}/"):
+                    return True
+        elif pattern.endswith("/**"):
+            base_pattern = pattern[:-3]
+            if base_pattern and _compile_segment_glob(
+                base_pattern, match_descendants=True
+            ).fullmatch(normalized_dir):
+                return True
+    return False
+
+
+def _is_reparse_point_or_symlink(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return True
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    file_attrs = int(getattr(info, "st_file_attributes", 0))
+    return bool(file_attrs & _WINDOWS_REPARSE_POINT_ATTR)
+
+
+def _resolve_contained_file(file_path: Path, root_real: str) -> Path | None:
     """Resolve o arquivo e garante contenção dentro do diretório alvo (anti-traversal)."""
     try:
-        resolved_file = file_path.resolve(strict=True)
-        resolved_file.relative_to(root_resolved)
+        target_real = os.path.realpath(file_path, strict=True)
+        if os.path.commonpath([root_real, target_real]) != root_real:
+            return None
     except (OSError, ValueError):
         return None
-    return resolved_file
+    return Path(target_real)
 
 
-def _read_eligible_text(file_path: Path, rel_posix: str) -> str | None:
+def _decode_bounded_bytes(raw_bytes: bytes, rel_posix: str) -> str | None:
+    if len(raw_bytes) > MAX_FILE_SIZE_BYTES:
+        logger.warning(
+            "Arquivo ignorado por exceder limite de %d bytes: %s",
+            MAX_FILE_SIZE_BYTES,
+            sanitize_terminal_text(rel_posix),
+        )
+        return None
+
+    if raw_bytes.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return raw_bytes.decode("utf-16", errors="replace")
+    if raw_bytes.startswith(codecs.BOM_UTF8):
+        return raw_bytes.decode("utf-8-sig", errors="replace")
+    if b"\x00" in raw_bytes:
+        return None
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def _read_eligible_text(
+    file_name_or_path: str | Path,
+    rel_posix: str,
+    *,
+    dir_fd: int | None = None,
+) -> str | None:
     """
-    Abre arquivo regular com O_NOFOLLOW/O_NONBLOCK, impõe limite de 512 KB
-    e detecta BOM UTF-16/UTF-8 antes da checagem de byte nulo (binários).
+    Abre arquivo regular com O_NOFOLLOW/O_NONBLOCK (e dir_fd em POSIX),
+    impõe limite de 512 KB, detecta BOM e checa byte nulo em todo o buffer limitado.
     """
-    # TODO (PR #3): POSIX dir_fd/openat ancestor walk
     flags = (
         os.O_RDONLY
         | int(getattr(os, "O_NOFOLLOW", 0))
         | int(getattr(os, "O_NONBLOCK", 0))
         | int(getattr(os, "O_BINARY", 0))
+        | int(getattr(os, "O_CLOEXEC", 0))
     )
     fd = -1
     try:
-        fd = os.open(file_path, flags)
+        if dir_fd is not None and _POSIX_DIR_FD_SUPPORTED:
+            fd = os.open(file_name_or_path, flags, dir_fd=dir_fd)
+        else:
+            fd = os.open(file_name_or_path, flags)
         file_stat = os.fstat(fd)
         if not stat.S_ISREG(file_stat.st_mode):
             return None
@@ -147,37 +286,96 @@ def _read_eligible_text(file_path: Path, rel_posix: str) -> str | None:
         if fd >= 0:
             os.close(fd)
 
-    if len(raw_bytes) > MAX_FILE_SIZE_BYTES:
-        logger.warning(
-            "Arquivo ignorado por exceder limite de %d bytes: %s",
-            MAX_FILE_SIZE_BYTES,
-            sanitize_terminal_text(rel_posix),
-        )
-        return None
-
-    if raw_bytes.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return raw_bytes.decode("utf-16", errors="replace")
-    if raw_bytes.startswith(codecs.BOM_UTF8):
-        return raw_bytes.decode("utf-8-sig", errors="replace")
-    if b"\x00" in raw_bytes[:8192]:
-        return None
-    return raw_bytes.decode("utf-8", errors="replace")
+    return _decode_bounded_bytes(raw_bytes, rel_posix)
 
 
-def scan_directory(
+def _scan_file_content(
+    content: str,
+    rel_posix: str,
+    file_name: str,
+    secret_scanner: SecretScanner,
+    sast_engine: SASTEngine,
+    findings: list[RawFinding],
+) -> None:
+    findings.extend(secret_scanner.scan_text(content, file_path=rel_posix))
+    if Path(file_name).suffix.lower() == ".py":
+        findings.extend(sast_engine.scan_code(content, file_path=rel_posix))
+
+
+def _scan_dir_posix_fd(
     target_dir: Path,
-    exclude_patterns: Sequence[str] = (),
-) -> LocalScanResult:
-    """
-    Executa varredura offline (Secrets + SAST Python AST) em um diretório local,
-    sem seguir symlinks e sem depender de banco de dados, Redis ou settings HTTP.
-    """
-    if not target_dir.exists() or not target_dir.is_dir():
-        raise ValueError(f"Diretório inválido ou inexistente: {target_dir}")
+    exclude_patterns: Sequence[str],
+    secret_scanner: SecretScanner,
+    sast_engine: SASTEngine,
+) -> tuple[int, list[RawFinding]]:
+    cloexec = int(getattr(os, "O_CLOEXEC", 0))
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | cloexec
+    root_fd = os.open(target_dir, os.O_RDONLY | os.O_DIRECTORY | cloexec)
+    findings: list[RawFinding] = []
+    files_scanned = 0
 
-    root_resolved = target_dir.resolve()
-    secret_scanner = SecretScanner()
-    sast_engine = SASTEngine()
+    def _walk_fd(current_fd: int, rel_prefix: str) -> None:
+        nonlocal files_scanned
+        subdirs: list[str] = []
+        files: list[str] = []
+        try:
+            with os.scandir(current_fd) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            subdirs.append(entry.name)
+                        elif entry.is_file(follow_symlinks=False):
+                            files.append(entry.name)
+                    except OSError:
+                        continue
+        except OSError:
+            return
+
+        for dir_name in sorted(subdirs):
+            if dir_name in DEFAULT_IGNORED_DIRS:
+                continue
+            rel_dir = f"{rel_prefix}/{dir_name}" if rel_prefix else dir_name
+            if exclude_patterns and _is_dir_unconditionally_excluded(rel_dir, exclude_patterns):
+                continue
+            try:
+                child_fd = os.open(dir_name, dir_flags, dir_fd=current_fd)
+            except OSError:
+                continue
+            try:
+                _walk_fd(child_fd, rel_dir)
+            finally:
+                os.close(child_fd)
+
+        for file_name in sorted(files):
+            if not _is_eligible_file(file_name, Path(file_name).suffix):
+                continue
+            rel_posix = f"{rel_prefix}/{file_name}" if rel_prefix else file_name
+            if exclude_patterns and _is_excluded(rel_posix, file_name, exclude_patterns):
+                continue
+            content = _read_eligible_text(file_name, rel_posix, dir_fd=current_fd)
+            if content is None:
+                continue
+            files_scanned += 1
+            _scan_file_content(
+                content, rel_posix, file_name, secret_scanner, sast_engine, findings
+            )
+
+    try:
+        _walk_fd(root_fd, "")
+    finally:
+        os.close(root_fd)
+    return files_scanned, findings
+
+
+def _scan_dir_fallback(
+    target_dir: Path,
+    exclude_patterns: Sequence[str],
+    secret_scanner: SecretScanner,
+    sast_engine: SASTEngine,
+) -> tuple[int, list[RawFinding]]:
+    root_real = os.path.realpath(target_dir)
     findings: list[RawFinding] = []
     files_scanned = 0
 
@@ -187,34 +385,67 @@ def scan_directory(
         followlinks=False,
     ):
         current_path = Path(current_root)
-        dirnames[:] = sorted(
-            name
-            for name in dirnames
-            if name not in DEFAULT_IGNORED_DIRS and not (current_path / name).is_symlink()
-        )
+        next_dirs: list[str] = []
+        for name in sorted(dirnames):
+            if name in DEFAULT_IGNORED_DIRS:
+                continue
+            child_path = current_path / name
+            if _is_reparse_point_or_symlink(child_path):
+                continue
+            rel_dir = child_path.relative_to(target_dir).as_posix()
+            if exclude_patterns and _is_dir_unconditionally_excluded(rel_dir, exclude_patterns):
+                continue
+            next_dirs.append(name)
+        dirnames[:] = next_dirs
 
         for file_name in sorted(filenames):
             file_path = current_path / file_name
-            if file_path.is_symlink() or not _is_eligible_file(file_name, file_path.suffix):
+            if _is_reparse_point_or_symlink(file_path) or not _is_eligible_file(
+                file_name, file_path.suffix
+            ):
                 continue
-
-            rel_path = file_path.relative_to(target_dir)
-            rel_posix = rel_path.as_posix()
-            if exclude_patterns and _is_excluded(rel_posix, rel_path.parts, exclude_patterns):
+            rel_posix = file_path.relative_to(target_dir).as_posix()
+            if exclude_patterns and _is_excluded(rel_posix, file_name, exclude_patterns):
                 continue
-
-            resolved_file = _resolve_contained_file(file_path, root_resolved)
+            resolved_file = _resolve_contained_file(file_path, root_real)
             if resolved_file is None:
                 continue
-
             content = _read_eligible_text(resolved_file, rel_posix)
             if content is None:
                 continue
-
             files_scanned += 1
-            findings.extend(secret_scanner.scan_text(content, file_path=rel_posix))
-            if file_path.suffix.lower() == ".py":
-                findings.extend(sast_engine.scan_code(content, file_path=rel_posix))
+            _scan_file_content(
+                content, rel_posix, file_name, secret_scanner, sast_engine, findings
+            )
+
+    return files_scanned, findings
+
+
+def scan_directory(
+    target_dir: Path,
+    exclude_patterns: Sequence[str] = (),
+) -> LocalScanResult:
+    """
+    Executa varredura offline (Secrets + SAST Python AST) em um diretório local,
+    sem seguir symlinks/reparse points e sem depender de banco, Redis ou settings HTTP.
+    """
+    if not target_dir.exists() or not target_dir.is_dir():
+        raise ValueError(f"Diretório inválido ou inexistente: {target_dir}")
+
+    secret_scanner = SecretScanner()
+    sast_engine = SASTEngine()
+
+    if _POSIX_DIR_FD_SUPPORTED:
+        files_scanned, findings = _scan_dir_posix_fd(
+            target_dir, exclude_patterns, secret_scanner, sast_engine
+        )
+    else:
+        files_scanned, findings = _scan_dir_fallback(
+            target_dir, exclude_patterns, secret_scanner, sast_engine
+        )
+
+    if exclude_patterns and files_scanned == 0:
+        logger.warning("Nenhum arquivo restante após aplicar padrões --exclude.")
 
     findings.sort(key=lambda f: f.cvss_score, reverse=True)
     assessment = calculate_risk_assessment(findings)
@@ -228,7 +459,7 @@ def scan_directory(
 
 def format_scan_text(result: LocalScanResult) -> str:
     """Formata o resultado da varredura offline para leitura humana no terminal."""
-    safe_target = sanitize_terminal_text(result.target)
+    safe_target = sanitize_terminal_text(result.target, single_line=True)
     lines = [
         "=" * 78,
         "SecSentinel Local Security Scan",
@@ -244,16 +475,31 @@ def format_scan_text(result: LocalScanResult) -> str:
         lines.append("Nenhum achado de segurança detectado.")
     else:
         for finding in result.findings:
-            location = sanitize_terminal_text(finding.file_path) if finding.file_path else "-"
+            location = (
+                sanitize_terminal_text(finding.file_path, single_line=True)
+                if finding.file_path
+                else "-"
+            )
             if finding.line_number is not None:
                 location = f"{location}:{finding.line_number}"
+            safe_title = sanitize_terminal_text(finding.title, single_line=True)
+            safe_description = sanitize_terminal_text(finding.description)
+            safe_remediation = sanitize_terminal_text(finding.remediation)
             lines.append(
                 f"[{finding.severity.value.upper()}] (CVSS {finding.cvss_score:.1f}) "
-                f"[{finding.category.value}] {finding.title}"
+                f"[{finding.category.value}] {safe_title}"
             )
             lines.append(f"  Local     : {location}")
-            lines.append(f"  Descrição : {finding.description}")
-            lines.append(f"  Remediação: {finding.remediation}")
+            taxonomy_parts: list[str] = []
+            if finding.cwe_id:
+                taxonomy_parts.append(sanitize_terminal_text(finding.cwe_id, single_line=True))
+            if finding.owasp_category:
+                safe_owasp = sanitize_terminal_text(finding.owasp_category, single_line=True)
+                taxonomy_parts.append(f"OWASP {safe_owasp}")
+            if taxonomy_parts:
+                lines.append(f"  Taxonomia : {' | '.join(taxonomy_parts)}")
+            lines.append(f"  Descrição : {safe_description}")
+            lines.append(f"  Remediação: {safe_remediation}")
             lines.append("")
     lines.append("=" * 78)
     return "\n".join(lines)
@@ -279,6 +525,8 @@ def format_scan_json(result: LocalScanResult) -> str:
                 "remediation": finding.remediation,
                 "file_path": finding.file_path,
                 "line_number": finding.line_number,
+                "cwe_id": finding.cwe_id,
+                "owasp_category": finding.owasp_category,
             }
             for finding in result.findings
         ],

@@ -118,6 +118,8 @@ def test_cli_scan_dir_formats_exclude_and_fail_on(
         "findings",
     }.issubset(payload.keys())
     assert aws_key not in out_json
+    assert payload["findings"][0]["cwe_id"] == "CWE-798"
+    assert payload["findings"][0]["owasp_category"] == "A04:2025"
 
     assert cli_main(["scan-dir", str(block_dir), "--fail-on", "warn"]) == 1
     _ = capsys.readouterr()
@@ -125,6 +127,7 @@ def test_cli_scan_dir_formats_exclude_and_fail_on(
     text_out = capsys.readouterr().out
     assert "Risk Score" in text_out
     assert "Veredito" in text_out
+    assert "Taxonomia : CWE-798 | OWASP A04:2025" in text_out
 
     # Diretório com achado WARN (hashlib.md5 -> MEDIUM 5.9)
     warn_dir = tmp_path / "warn"
@@ -300,3 +303,163 @@ def test_format_scan_text_sanitizes_ansi_and_control_chars() -> None:
     text = format_scan_text(res)
     for bad in ("\x1b", "\r", "\x07", "\u202e"):
         assert bad not in text
+
+
+def test_rt15_exclude_semantics_deterministic_and_scoped(tmp_path: Path) -> None:
+    """RT-15: --exclude usa fnmatchcase determinístico sem remover subdiretórios homônimos."""
+    files = {
+        "tests/test_sample.py": 'eval("1")\n',
+        "src/config/secrets.py": 'eval("2")\n',
+        "config/top.py": 'eval("3")\n',
+        "assets/app.min.js": f'KEY = "{_make_fake_aws_key()}"\n',
+        "src/generated/out.py": 'eval("4")\n',
+        "src/Keep.PY": 'eval("5")\n',
+    }
+    for rel, content in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    result = scan_directory(
+        tmp_path,
+        exclude_patterns=[
+            "tests",
+            "config",
+            "*.min.js",
+            "src/generated/*.py",
+            "src/keep.py",
+        ],
+    )
+    scanned_paths = {f.file_path for f in result.findings}
+    assert scanned_paths == {"src/config/secrets.py", "src/Keep.PY"}
+
+
+def test_rt17_cli_handles_interrupt_eof_and_os_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """RT-17: CLI encerra com códigos e mensagens sanitizadas em Ctrl+C, EOF e OSError."""
+    # KeyboardInterrupt -> 130
+    def raise_interrupt(*_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("secsentinel.cli.scan_directory", raise_interrupt)
+    assert cli_main(["scan-dir", str(tmp_path)]) == 130
+    assert "interrompida" in capsys.readouterr().err
+
+    # EOFError -> 1
+    def raise_eof(_prompt: str = "") -> str:
+        raise EOFError
+
+    monkeypatch.setattr(getpass, "getpass", raise_eof)
+    assert cli_main(["create-admin", "--email", "admin@secsentinel.local"]) == 1
+    assert "Entrada encerrada" in capsys.readouterr().err
+
+    # PermissionError -> 1 (mensagem estática sem vazar filename/ANSI/CRLF)
+    def raise_perm(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError(13, "acesso negado\x1b[31m\r\n", "/secret/private.key")
+
+    monkeypatch.setattr("secsentinel.cli.scan_directory", raise_perm)
+    assert cli_main(["scan-dir", str(tmp_path)]) == 1
+    perm_err = capsys.readouterr().err
+    assert "permissão negada" in perm_err
+    assert "/secret/private.key" not in perm_err
+    assert "\x1b" not in perm_err
+    assert "\r" not in perm_err
+
+    # FileNotFoundError -> 1 (estático)
+    def raise_fnf(*_args: object, **_kwargs: object) -> None:
+        raise FileNotFoundError(2, "missing", "/secret/hidden.py")
+
+    monkeypatch.setattr("secsentinel.cli.scan_directory", raise_fnf)
+    assert cli_main(["scan-dir", str(tmp_path)]) == 1
+    fnf_err = capsys.readouterr().err
+    assert "não encontrado" in fnf_err
+    assert "/secret/hidden.py" not in fnf_err
+
+    # OSError -> 1 (estático)
+    def raise_os(*_args: object, **_kwargs: object) -> None:
+        raise OSError(5, "disco indisponível", "/mnt/secret_disk")
+
+    monkeypatch.setattr("secsentinel.cli.scan_directory", raise_os)
+    assert cli_main(["scan-dir", str(tmp_path)]) == 1
+    os_err = capsys.readouterr().err
+    assert "não foi possível acessar" in os_err
+    assert "/mnt/secret_disk" not in os_err
+
+    # RT-P3-14: create-admin inesperado não vaza credenciais nem traceback
+    async def raise_unexpected(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("db leak secret_password_123")
+
+    monkeypatch.setattr(getpass, "getpass", lambda _prompt="": "StrongPass!2026")
+    monkeypatch.setattr("secsentinel.cli.create_admin_user", raise_unexpected)
+    assert cli_main(["create-admin", "--email", "admin@secsentinel.local"]) == 1
+    admin_err = capsys.readouterr().err
+    assert "falha ao criar o usuário administrador" in admin_err
+    assert "secret_password_123" not in admin_err
+    assert "StrongPass!2026" not in admin_err
+    assert "Traceback" not in admin_err
+
+
+def test_rt_p3_12_15_17_glob_pruning_nul_warning_and_text_sanitization(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """RT-P3-12 / RT-P3-15 / RT-P3-17: glob **, não-poda, NUL >8KB, aviso e sanitização."""
+    from secsentinel.models.finding import ScannerCategory, SeverityLevel
+    from secsentinel.scanners.base import RawFinding
+
+    # tests/sub/keep.json não deve ser podado por tests/*.py (RT-P3-17)
+    files = {
+        "tests/drop.py": 'eval("1")\n',
+        "tests/sub/keep.py": 'eval("2")\n',
+        "src/gen/skip.py": 'eval("3")\n',
+        "pkg/deep/cache.py": 'eval("4")\n',
+        "late_nul.py": None,
+    }
+    for rel, content in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if content is None:
+            path.write_bytes(b'eval("5")\n' + (b"# pad\n" * 2000) + b"\x00tail")
+        else:
+            path.write_text(content, encoding="utf-8")
+
+    result = scan_directory(
+        tmp_path,
+        exclude_patterns=[
+            "./tests//./*.py",
+            "src\\gen\\",
+            "**/cache.py",
+        ],
+    )
+    assert {f.file_path for f in result.findings} == {"tests/sub/keep.py"}
+
+    # Aviso em stderr quando --exclude zera os arquivos analisados
+    code = cli_main(["scan-dir", str(tmp_path), "--exclude", "**/*.py", "--fail-on", "none"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "nenhum arquivo analisado" in captured.err
+
+    # RT-P3-15: sanitização de title (single_line), description e remediation + bidi U+200E/F/061C
+    dirty = RawFinding(
+        category=ScannerCategory.SAST,
+        severity=SeverityLevel.HIGH,
+        cvss_score=7.5,
+        title="Bad\x1b[31m\r\nTitle\u200e\u200f\u061c\u202e",
+        description="Desc\x1b]0;pwn\x07\u200eLine",
+        remediation="Rem\x1b[32m\u2066Fix",
+        file_path="a.py",
+        line_number=1,
+    )
+    rendered = format_scan_text(
+        LocalScanResult(
+            target=str(tmp_path),
+            files_scanned=1,
+            assessment=calculate_risk_assessment([dirty]),
+            findings=[dirty],
+        )
+    )
+    for bad in ("\x1b", "\x07", "\r", "\u200e", "\u200f", "\u061c", "\u202e", "\u2066"):
+        assert bad not in rendered

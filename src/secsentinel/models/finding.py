@@ -57,6 +57,8 @@ class Finding(UUIDAuditMixin, Base):
     description: Mapped[str] = mapped_column(Text, nullable=False)
     file_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     line_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cwe_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    owasp_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
     remediation: Mapped[str] = mapped_column(Text, nullable=False)
 
     scan: Mapped["Scan"] = relationship("Scan", back_populates="findings")

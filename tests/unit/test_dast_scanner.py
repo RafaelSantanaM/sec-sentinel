@@ -80,6 +80,32 @@ async def test_dast_detects_missing_headers_cors_reflection_and_jwt_alg_none() -
     critical_count = sum(1 for f in findings if f.severity == SeverityLevel.CRITICAL)
     assert critical_count == 2
 
+    by_rule = {f.title.split("]")[0]: f for f in findings}
+    assert (by_rule["[DAST-HDR-001"].cwe_id, by_rule["[DAST-HDR-001"].owasp_category) == (
+        "CWE-319",
+        "A02:2025",
+    )
+    assert (by_rule["[DAST-HDR-002"].cwe_id, by_rule["[DAST-HDR-002"].owasp_category) == (
+        "CWE-693",
+        "A02:2025",
+    )
+    assert (by_rule["[DAST-HDR-003"].cwe_id, by_rule["[DAST-HDR-003"].owasp_category) == (
+        "CWE-693",
+        "A02:2025",
+    )
+    assert (by_rule["[DAST-HDR-004"].cwe_id, by_rule["[DAST-HDR-004"].owasp_category) == (
+        "CWE-200",
+        "A02:2025",
+    )
+    assert (by_rule["[DAST-CORS-001"].cwe_id, by_rule["[DAST-CORS-001"].owasp_category) == (
+        "CWE-942",
+        "A01:2025",
+    )
+    assert (by_rule["[DAST-JWT-001"].cwe_id, by_rule["[DAST-JWT-001"].owasp_category) == (
+        "CWE-347",
+        "A07:2025",
+    )
+
 
 @pytest.mark.asyncio
 async def test_dast_hardened_api_returns_zero_findings() -> None:
@@ -136,6 +162,8 @@ async def test_dast_detects_x_powered_by_header() -> None:
     assert finding.category == ScannerCategory.DAST
     assert finding.severity == SeverityLevel.INFO
     assert finding.cvss_score == 2.0
+    assert finding.cwe_id == "CWE-200"
+    assert finding.owasp_category == "A02:2025"
     assert "Express" in finding.description
     assert "X-Powered-By" in finding.remediation
 

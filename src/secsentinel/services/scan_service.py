@@ -192,6 +192,8 @@ class ScanService:
                 remediation=f.remediation,
                 file_path=f.file_path,
                 line_number=f.line_number,
+                cwe_id=f.cwe_id,
+                owasp_category=f.owasp_category,
             )
             for f in scan.findings
         ]
