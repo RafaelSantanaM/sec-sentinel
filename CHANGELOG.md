@@ -8,6 +8,38 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e
 ## [Unreleased]
 
 ### Adicionado
+- **Taxonomia Estruturada de Achados (`cwe_id` e `owasp_category`) — PR #3 (Onda 2):**
+  - Novos campos opcionais em `RawFinding`, `Finding` (`String(32)`/`String(64)` nullable) e
+    `FindingRead`, com migração Alembic `9c4f2a7b1e30_add_finding_taxonomy_fields.py`.
+  - Propagação ponta a ponta em `ScanRepository`, `ScanService`, `worker/tasks.py` e no CLI
+    (`format_scan_json()` e linha `Taxonomia :` em `format_scan_text()`).
+  - Mapeamento CWE/OWASP 2025 em todas as regras existentes de `SecretScanner` (`CWE-798`,
+    `A04:2025` / `A03:2025` para PyPI e npm), `APIProber` (DAST) e `SASTEngine`.
+- **`SASTEngine` 2026 (`src/secsentinel/scanners/sast/engine.py`):**
+  - Resolução de aliases de import (`import X as Y`, `from X import Y as Z`), isolamento de
+    escopo por função/classe e rastreamento de handles (`tarfile`, `zipfile`, `requests.Session`,
+    `httpx.*Client`) e taint de saídas de LLMs.
+  - `SAST-XSS-001` (`CWE-79`, `A05:2025`, HIGH `7.5`): `jinja2.Environment` sem/com
+    `autoescape=False` e `markupsafe.Markup`/`flask.Markup` dinâmico.
+  - `SAST-SSTI-001` (`CWE-1336`, `A05:2025`, CRITICAL `9.1`): `jinja2.Template` /
+    `flask.render_template_string` com entrada não constante.
+  - `SAST-ERR-001` (`CWE-755`, `A10:2025`, MEDIUM `5.3`): `except:` nu ou amplo contendo
+    apenas `pass` e/ou `...`.
+  - `SAST-PATH-001` (`CWE-22`, `A01:2025`, HIGH `8.1`): extração `tarfile` sem
+    `filter="data"`/`tarfile.data_filter` e `zipfile.ZipFile.extractall()`.
+  - `SAST-TLS-001` (`CWE-295`, `A04:2025`, HIGH `7.4`): `verify=False` em `requests`/`httpx`/
+    clientes rastreados, `ssl._create_unverified_context()`, `check_hostname = False` e
+    `verify_mode = ssl.CERT_NONE`.
+  - `SAST-LLM-001` (`CWE-94`, `LLM10:2026 / ASI05:2026`, CRITICAL `9.6`): saída de LLM fluindo
+    para `eval`, `exec`, `os.system`, `os.popen`, `subprocess.*` (mesmo `shell=False`) ou
+    `.execute`/`.executemany`/`.raw`.
+  - Supressão inline `# nosec` / `# secsentinel:ignore` via `tokenize.COMMENT` com escopo
+    opcional por rule ID e log `INFO` auditável (paridade RT-10).
+- **Higiene de CLI (RT-15 e RT-17):**
+  - `local_scanner._is_excluded()` (RT-15): `fnmatch.fnmatchcase` determinístico em POSIX;
+    padrões sem `/` não removem mais subdiretórios aninhados homônimos.
+  - `cli.main()` (RT-17): tratamento limpo e sanitizado de `KeyboardInterrupt` (exit `130`),
+    `EOFError` (exit `1`) e `PermissionError`/`OSError` (exit `1`).
 - **`SecretScanner` 2026 (`src/secsentinel/scanners/secrets/engine.py`):**
   - `SEC-GH-002`: detecção de GitHub Fine-Grained PAT (`github_pat_...`).
   - `SEC-OPENAI-001`: chaves OpenAI (`sk-proj-`, `sk-svcacct-`, `sk-admin-` e legado `T3BlbkFJ`).
@@ -43,7 +75,22 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e
     `.pem`, `.key`, `.properties`, `.conf`, `Dockerfile.*`, `Containerfile.*`) e saída sanitizada.
   - `dast/engine.py` (RT-14): sanitização ANSI/bidi e redação de segredos em `Server` e
     `X-Powered-By`.
-- **Documentação:** ADR `docs/adr/0001-secrets-2026-and-local-cli.md` e este `CHANGELOG.md`.
+- **Hardening Red Team → Blue Team PR #3 (`RT-P3-01`..`RT-P3-15`, `RT-P3-17`):**
+  - `SASTEngine`: `# nosec` *fail-closed* ancorado em `tokenize.COMMENT`, `_eval_const_bool`,
+    allowlist estática de `import *`, `self_types` por classe, `:=`/tuple unpack,
+    `env.from_string`, `requests.api.*`/`httpx.stream`/`VerifyMode.CERT_NONE`,
+    `TarFile.{gzopen,bz2open,xzopen,taropen}`/unbound/`shutil.unpack_archive`, `select_autoescape`/
+    `lambda`/`Markup(base=...)`, taint LLM (`json.loads`, `.json()`, `dict`, mutação de lista,
+    LCEL `|`, `.beta.chat.completions.create`) com isenção de queries parametrizadas e gating SQL,
+    `SAST-ERR-001` ampliado e matching SQL O(N) em slice de 4096 chars.
+  - `local_scanner.py` e `sanitize.py`: walk POSIX via `dir_fd`/`O_NOFOLLOW`/`O_DIRECTORY` e
+    guard de reparse points no Windows, glob consciente de segmentos (`**`) com poda segura,
+    checagem `\x00` no buffer limitado inteiro, aviso quando `--exclude` zera arquivos e
+    sanitização `single_line=True` + bidi (`\u200e`, `\u200f`, `\u061c`).
+  - `cli.py`: mensagens estáticas em `PermissionError`/`FileNotFoundError`/`OSError` (sem
+    vazar paths) e captura genérica sanitizada em `create-admin`. (`RT-P3-16` adiado para PR #4.)
+- **Documentação:** ADRs `docs/adr/0001-secrets-2026-and-local-cli.md` e
+  `docs/adr/0002-sast-2026-and-finding-taxonomy.md`, além deste `CHANGELOG.md`.
 
 ### Segurança
 - Guard *fail-fast* em `seed_demo_data()` (`src/secsentinel/seed.py`) restringindo a execução
