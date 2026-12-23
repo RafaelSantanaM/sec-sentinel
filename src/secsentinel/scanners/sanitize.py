@@ -1,4 +1,6 @@
+import json
 import re
+from typing import Any
 
 ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)"
@@ -23,3 +25,11 @@ def sanitize_terminal_text(
     if max_len is not None and len(cleaned) > max_len:
         return f"{cleaned[:max_len]}...[truncated]"
     return cleaned
+
+
+def safe_json_loads(text: str) -> Any:
+    """Decodifica JSON capturando erros de sintaxe, valor e recursão excessiva."""
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, RecursionError, ValueError):
+        return None
