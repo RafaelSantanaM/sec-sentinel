@@ -25,6 +25,8 @@ class FindingRead(BaseModel):
     description: str
     file_path: str | None = None
     line_number: int | None = None
+    cwe_id: str | None = None
+    owasp_category: str | None = None
     remediation: str
 
 

@@ -55,6 +55,8 @@ def test_detects_aws_github_and_private_keys() -> None:
     for f in findings:
         assert f.category == ScannerCategory.SECRETS
         assert f.severity == SeverityLevel.CRITICAL
+        assert f.cwe_id == "CWE-798"
+        assert f.owasp_category == "A04:2025"
         assert "AKIAIOSFODNN7EXAMPLE" not in f.description
         assert "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8" not in f.description
 
@@ -126,6 +128,11 @@ def test_detects_2026_ai_vcs_and_package_registry_secrets() -> None:
     raw_secrets = [gh_fine, openai_proj, openai_legacy, anthropic, gemini, huggingface, pypi, npm]
     for finding in findings:
         assert "SEC-ENTROPY-001" not in finding.title
+        assert finding.cwe_id == "CWE-798"
+        if "SEC-PYPI-001" in finding.title or "SEC-NPM-001" in finding.title:
+            assert finding.owasp_category == "A03:2025"
+        else:
+            assert finding.owasp_category == "A04:2025"
         for secret in raw_secrets:
             assert secret not in finding.description
 
@@ -387,6 +394,11 @@ def test_rt09_provider_boundary_anthropic_testpypi_and_npmrc() -> None:
     assert sum("SEC-PYPI-001" in t for t in titles) == 2
     assert sum("SEC-NPM-002" in t for t in titles) == 1
     for finding in findings:
+        assert finding.cwe_id == "CWE-798"
+        if "SEC-PYPI-001" in finding.title or "SEC-NPM-002" in finding.title:
+            assert finding.owasp_category == "A03:2025"
+        else:
+            assert finding.owasp_category == "A04:2025"
         assert npmrc_uuid not in finding.description
 
 

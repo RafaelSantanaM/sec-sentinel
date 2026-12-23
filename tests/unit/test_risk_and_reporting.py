@@ -153,6 +153,8 @@ async def test_end_to_end_full_audit_pipeline_and_executive_report_endpoint(
                     description=raw.description,
                     file_path=raw.file_path,
                     line_number=raw.line_number,
+                    cwe_id=raw.cwe_id,
+                    owasp_category=raw.owasp_category,
                     remediation=raw.remediation,
                     created_at=now,
                     updated_at=now,
@@ -226,3 +228,12 @@ def run_untrusted(user_input: str):
 
         # Garante que a chave AWS real jamais aparece em texto claro no relatório JSON!
         assert raw_aws_key not in report_res.text
+
+        # Verifica propagação da taxonomia CWE / OWASP até o relatório executivo JSON
+        by_prefix = {f["title"].split("]")[0]: f for f in report["findings"]}
+        assert by_prefix["[SEC-AWS-001"]["cwe_id"] == "CWE-798"
+        assert by_prefix["[SEC-AWS-001"]["owasp_category"] == "A04:2025"
+        assert by_prefix["[SAST-EXEC-001"]["cwe_id"] == "CWE-95"
+        assert by_prefix["[SAST-EXEC-001"]["owasp_category"] == "A05:2025"
+        assert by_prefix["[DAST-HDR-001"]["cwe_id"] == "CWE-319"
+        assert by_prefix["[DAST-HDR-001"]["owasp_category"] == "A02:2025"
