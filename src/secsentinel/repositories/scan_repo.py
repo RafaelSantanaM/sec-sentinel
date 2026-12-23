@@ -72,12 +72,14 @@ class ScanRepository:
                 category=raw.category,
                 severity=raw.severity,
                 cvss_score=raw.cvss_score,
-                title=raw.title,
+                title=raw.title[:255],
                 description=raw.description,
-                file_path=raw.file_path,
+                file_path=raw.file_path[:2048] if raw.file_path is not None else None,
                 line_number=raw.line_number,
-                cwe_id=raw.cwe_id,
-                owasp_category=raw.owasp_category,
+                cwe_id=raw.cwe_id[:32] if raw.cwe_id is not None else None,
+                owasp_category=(
+                    raw.owasp_category[:64] if raw.owasp_category is not None else None
+                ),
                 remediation=raw.remediation,
             )
             self._session.add(finding_model)
