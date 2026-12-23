@@ -8,6 +8,37 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e
 ## [Unreleased]
 
 ### Adicionado
+- **DAST ASVS 5.0, Anti-DNS Rebinding (IP Pinning), `probe-url` e Baseline — PR #4 (Onda 3):**
+  - Validador SSRF compartilhado (`src/secsentinel/scanners/network.py`, puro stdlib):
+    bloqueia CGNAT (`100.64.0.0/10`), sufixos `.internal`/`.localhost`/`.local`, `metadata.goog`,
+    trailing dot (`localhost.`) e recursivamente IPv6 embutidos (`ipv4_mapped`, `sixtofour`,
+    `teredo`). Reutilizado em `schemas/scan.py`, `scanners/dast/engine.py` e `cli.py`.
+  - Anti-DNS Rebinding TOCTOU (`resolve_and_validate_target_dns` + `_PinnedHostTransport`):
+    resolução DNS única, validação de todos os IPs, IP pinning com `Host` preservado,
+    `trust_env=False` e `extensions["sni_hostname"]` como `str` ASCII (verificado em runtime
+    com `httpx 0.29.0` + `httpcore 1.0.9` + `anyio 4.16.0`).
+  - Corpo de resposta limitado via `_read_bounded_body()` (`64 KB`) em todas as sondas DAST.
+  - 5 novas sondas ASVS 5.0 / OWASP A02:2025: `DAST-CORS-003` (`Origin: null` + credenciais),
+    `DAST-COOKIE-001` (flags `Set-Cookie` sem jamais emitir valores), `DAST-CACHE-001`
+    (`Cache-Control: no-store` em `2xx` com sessão/auth), `DAST-DISC-001` (OpenAPI/Swagger
+    expostos) e `DAST-DISC-002` (introspecção GraphQL habilitada).
+  - Subcomando CLI offline `probe-url` (`--format`, `--fail-on`, `--timeout`, `--no-discovery`)
+    com validação prévia anti-SSRF e erros sanitizados.
+  - Baseline auditável `.secsentinel-ignore.json` (`src/secsentinel/scanners/baseline.py`,
+    `RT-10`) *fail-closed* com expiração obrigatória, dono, motivo, rejeição de wildcards e
+    paths relativos, integrado a `scan_directory()` e `scan-dir --ignore-file`.
+  - Alinhamento de persistência (`RT-P3-16`): `Finding.file_path` ampliado para `String(2048)`
+    com migração `d4e8f1a2b3c4_widen_finding_file_path.py` e truncamento seguro em
+    `ScanRepository.complete_scan_with_findings()`.
+  - Documentação: ADR `docs/adr/0003-dast-asvs5-dns-pinning-and-baseline.md`.
+  - Hardening Red Team → Blue Team PR #4 (`RT-01`..`RT-13`): `Accept-Encoding: identity` +
+    `aiter_raw()` com bloqueio de respostas comprimidas (`RT-01`, `RT-13`),
+    `sanitize_url_for_output()` (`RT-02`), gate pré-parse anti-bypass + IPv4 não canônico +
+    NAT64/site-local/IDNA (`RT-03`, `RT-07`, `RT-10`, `RT-11`), `safe_json_loads()` (`RT-05`),
+    parser de cookies `last-wins` + prefixos `__Secure-`/`__Host-` (`RT-04`, `RT-12`),
+    `DAST-CACHE-001` em `2xx`/`3xx`/`4xx` com token exato (`RT-08`), CORS multi-header
+    (`RT-09`), validação estrita de OpenAPI/Swagger/GraphQL (`RT-13`) e baseline com UTC,
+    `line_number` exato e avisos em `stderr` (`RT-06`). (`RT-14` → PR #5; `RT-15` → PR #6.)
 - **Taxonomia Estruturada de Achados (`cwe_id` e `owasp_category`) — PR #3 (Onda 2):**
   - Novos campos opcionais em `RawFinding`, `Finding` (`String(32)`/`String(64)` nullable) e
     `FindingRead`, com migração Alembic `9c4f2a7b1e30_add_finding_taxonomy_fields.py`.
