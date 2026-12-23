@@ -463,3 +463,332 @@ def test_rt_p3_12_15_17_glob_pruning_nul_warning_and_text_sanitization(
     )
     for bad in ("\x1b", "\x07", "\r", "\u200e", "\u200f", "\u061c", "\u202e", "\u2066"):
         assert bad not in rendered
+
+
+def test_baseline_auto_load_ignore_file_and_fail_closed_validation(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """RT-10: valida baseline .secsentinel-ignore.json com expiração e fail-closed."""
+    from datetime import date, timedelta
+
+    from secsentinel.scanners.baseline import MAX_BASELINE_SIZE_BYTES, load_baseline
+
+    future_date = (date.today() + timedelta(days=30)).isoformat()
+    past_date = (date.today() - timedelta(days=1)).isoformat()
+
+    (tmp_path / "legacy.py").write_text(
+        'import hashlib\na = hashlib.md5(b"x").hexdigest()\nb = eval("1")\n',
+        encoding="utf-8",
+    )
+
+    baseline_payload = {
+        "entries": [
+            {
+                "rule_id": "SAST-CRYPTO-001",
+                "file_path": "legacy.py",
+                "line_number": 2,
+                "reason": "Checksum legado não criptográfico.",
+                "owner": "appsec@secsentinel.io",
+                "expires_at": future_date,
+            },
+            # Expirada -> ignorada
+            {
+                "rule_id": "SAST-EXEC-001",
+                "file_path": "legacy.py",
+                "reason": "Expirado",
+                "owner": "dev@secsentinel.io",
+                "expires_at": past_date,
+            },
+            # Wildcard -> ignorada
+            {
+                "rule_id": "*",
+                "file_path": "legacy.py",
+                "reason": "Wildcard proibido",
+                "owner": "dev@secsentinel.io",
+                "expires_at": future_date,
+            },
+            # Traversal -> ignorada
+            {
+                "rule_id": "SAST-EXEC-001",
+                "file_path": "../legacy.py",
+                "reason": "Traversal",
+                "owner": "dev@secsentinel.io",
+                "expires_at": future_date,
+            },
+            # Caminho absoluto -> ignorada
+            {
+                "rule_id": "SAST-EXEC-001",
+                "file_path": "/etc/passwd",
+                "reason": "Absoluto",
+                "owner": "dev@secsentinel.io",
+                "expires_at": future_date,
+            },
+            # line_number bool -> ignorada
+            {
+                "rule_id": "SAST-EXEC-001",
+                "file_path": "legacy.py",
+                "line_number": True,
+                "reason": "Tipo inválido",
+                "owner": "dev@secsentinel.io",
+                "expires_at": future_date,
+            },
+            # Sem owner -> ignorada
+            {
+                "rule_id": "SAST-EXEC-001",
+                "file_path": "legacy.py",
+                "reason": "Sem dono",
+                "expires_at": future_date,
+            },
+            # Data inválida -> ignorada
+            {
+                "rule_id": "SAST-EXEC-001",
+                "file_path": "legacy.py",
+                "reason": "Data ruim",
+                "owner": "dev@secsentinel.io",
+                "expires_at": "2026-13-40",
+            },
+        ]
+    }
+    baseline_path = tmp_path / ".secsentinel-ignore.json"
+    baseline_path.write_text(json.dumps(baseline_payload), encoding="utf-8")
+
+    with caplog.at_level("INFO", logger="secsentinel.scanners.baseline"):
+        result = scan_directory(tmp_path)
+
+    titles = [f.title for f in result.findings]
+    assert not any("SAST-CRYPTO-001" in t for t in titles)
+    assert any("SAST-EXEC-001" in t for t in titles)
+    assert "Baseline suppressed finding rule_id=SAST-CRYPTO-001" in caplog.text
+    assert "owner=appsec@secsentinel.io" in caplog.text
+    assert "expirada e ignorada" in caplog.text
+
+    # CLI --ignore-file com JSON inválido -> fail-closed (nada suprimido)
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    code = cli_main(
+        ["scan-dir", str(tmp_path), "--ignore-file", str(bad_json), "--fail-on", "none"]
+    )
+    assert code == 0
+    out_text = capsys.readouterr().out
+    assert "SAST-CRYPTO-001" in out_text
+    assert "SAST-EXEC-001" in out_text
+
+    # Arquivo > 256 KB -> fail-closed
+    huge_baseline = tmp_path / "huge-ignore.json"
+    huge_baseline.write_bytes(b" " * (MAX_BASELINE_SIZE_BYTES + 10))
+    assert load_baseline(huge_baseline) == []
+
+    # Symlink -> fail-closed
+    link_baseline = tmp_path / "link-ignore.json"
+    try:
+        link_baseline.symlink_to(baseline_path)
+    except OSError:
+        pytest.skip("Sem permissão para criar symlinks neste ambiente.")
+    assert load_baseline(link_baseline) == []
+
+
+def test_cli_probe_url_validation_errors_and_happy_path(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """Valida subcomando offline probe-url (timeout, anti-SSRF, erros sanitizados e formatos)."""
+    import httpx
+
+    from secsentinel.models.finding import ScannerCategory, SeverityLevel
+    from secsentinel.scanners.base import RawFinding
+    from secsentinel.scanners.dast.engine import APIProber, SSRFResolutionError
+
+    # Timeout inválido
+    assert cli_main(["probe-url", "https://example.com", "--timeout", "0.1"]) == 1
+    assert "--timeout" in capsys.readouterr().err
+    assert cli_main(["probe-url", "https://example.com", "--timeout", "31"]) == 1
+    _ = capsys.readouterr()
+
+    # SSRF bloqueado localmente antes de qualquer conexão
+    for bad_url in (
+        "file:///etc/passwd",
+        "http://127.0.0.1/admin",
+        "http://localhost./health",
+        "http://[::ffff:127.0.0.1]/health",
+    ):
+        assert cli_main(["probe-url", bad_url]) == 1
+        err = capsys.readouterr().err
+        assert "Erro" in err
+        assert "Traceback" not in err
+
+    # Erro SSRF vindo do prober
+    async def raise_ssrf(self: object, _target_url: str) -> list[RawFinding]:
+        raise SSRFResolutionError("SSRF DNS REBINDING BLOCKED: ip interno\x1b[31m")
+
+    monkeypatch.setattr(
+        "secsentinel.scanners.dast.engine.APIProber.probe_endpoint",
+        raise_ssrf,
+    )
+    assert cli_main(["probe-url", "https://rebind.example.com"]) == 1
+    ssrf_err = capsys.readouterr().err
+    assert "SSRF DNS REBINDING BLOCKED" in ssrf_err
+    assert "\x1b" not in ssrf_err
+
+    # Erro de rede httpx -> mensagem estática sem traceback
+    async def raise_net(self: object, _target_url: str) -> list[RawFinding]:
+        raise httpx.ConnectError("internal socket detail 10.0.0.5")
+
+    monkeypatch.setattr(
+        "secsentinel.scanners.dast.engine.APIProber.probe_endpoint",
+        raise_net,
+    )
+    assert cli_main(["probe-url", "https://api.example.com"]) == 1
+    net_err = capsys.readouterr().err
+    assert "falha de rede" in net_err
+    assert "10.0.0.5" not in net_err
+    assert "Traceback" not in net_err
+
+    # Caminho feliz com --no-discovery e --format json
+    seen_discovery: list[bool] = []
+
+    async def fake_ok_probe(self: APIProber, target_url: str) -> list[RawFinding]:
+        seen_discovery.append(bool(self.probe_discovery))
+        return [
+            RawFinding(
+                category=ScannerCategory.DAST,
+                severity=SeverityLevel.MEDIUM,
+                cvss_score=5.3,
+                title="[DAST-HDR-001] Ausência de HSTS",
+                description="desc",
+                remediation="rem",
+                file_path=target_url,
+                cwe_id="CWE-319",
+                owasp_category="A02:2025",
+            )
+        ]
+
+    monkeypatch.setattr(
+        "secsentinel.scanners.dast.engine.APIProber.probe_endpoint",
+        fake_ok_probe,
+    )
+    assert (
+        cli_main(
+            [
+                "probe-url",
+                "https://api.example.com/v1",
+                "--format",
+                "json",
+                "--fail-on",
+                "warn",
+                "--no-discovery",
+            ]
+        )
+        == 1
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["verdict"] == "WARN"
+    assert payload["files_scanned"] == 1
+    assert payload["total_findings"] == 1
+    assert seen_discovery == [False]
+
+    # Subprocess offline sem .env / JWT_SECRET_KEY
+    repo_src = Path(__file__).resolve().parents[2] / "src"
+    scrubbed_env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(repo_src)}
+    if "SYSTEMROOT" in os.environ:
+        scrubbed_env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "secsentinel.cli", "probe-url", "http://127.0.0.1/health"],
+        cwd=tmp_path,
+        env=scrubbed_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert "SSRF BLOCKED" in proc.stderr
+
+
+def test_rt05_rt06_baseline_recursion_exact_line_and_long_lived_stderr(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """RT-05/RT-06: RecursionError fail-closed, line_number exato e avisos em stderr."""
+    from datetime import UTC, datetime, timedelta
+
+    from secsentinel.scanners.baseline import load_baseline
+
+    (tmp_path / "sample.py").write_text(
+        'import hashlib\na = hashlib.md5(b"x").hexdigest()\nb = eval("1")\n',
+        encoding="utf-8",
+    )
+
+    # RT-05: JSON profundamente aninhado não levanta traceback
+    deep_json = tmp_path / "deep.json"
+    deep_json.write_text(("[" * 1500) + ("]" * 1500), encoding="utf-8")
+    assert load_baseline(deep_json) == []
+
+    # RT-06: line_number None NÃO atua como wildcard sobre achado na linha 2;
+    #        validade '9999-12-31' é aceita com aviso em log e stderr (mantendo JSON limpo!).
+    today_utc = datetime.now(UTC).date()
+    soon = (today_utc + timedelta(days=10)).isoformat()
+    baseline_data = {
+        "entries": [
+            {
+                "rule_id": "SAST-CRYPTO-001",
+                "file_path": "sample.py",
+                "reason": "Sem line_number não deve suprimir linha 2.",
+                "owner": "appsec@secsentinel.io",
+                "expires_at": soon,
+            },
+            {
+                "rule_id": "SAST-EXEC-001",
+                "file_path": "sample.py",
+                "line_number": 3,
+                "reason": "Exceção de longo prazo para teste.",
+                "owner": "appsec@secsentinel.io",
+                "expires_at": "9999-12-31",
+            },
+        ]
+    }
+    baseline_file = tmp_path / ".secsentinel-ignore.json"
+    baseline_file.write_text(json.dumps(baseline_data), encoding="utf-8")
+
+    with caplog.at_level("WARNING", logger="secsentinel.scanners.baseline"):
+        code = cli_main(["scan-dir", str(tmp_path), "--format", "json", "--fail-on", "none"])
+
+    captured = capsys.readouterr()
+    assert code == 0
+    payload = json.loads(captured.out)
+    titles = [f["title"] for f in payload["findings"]]
+    assert any("SAST-CRYPTO-001" in t for t in titles)
+    assert not any("SAST-EXEC-001" in t for t in titles)
+    assert "validade superior a 365 dias" in caplog.text
+    assert "1 achado(s) suprimido(s)" in captured.err
+    assert "1 entrada(s) de baseline com validade superior a 365 dias" in captured.err
+
+
+def test_rt11_cli_probe_url_handles_invalid_url_and_userinfo_without_leak(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """RT-02/RT-11: userinfo bloqueado sem ecoar segredo e httpx.InvalidURL sem traceback."""
+    import httpx
+
+    assert cli_main(["probe-url", "https://admin:TopSecretPW@api.example.com/v1"]) == 1
+    err_userinfo = capsys.readouterr().err
+    assert "userinfo" in err_userinfo
+    assert "TopSecretPW" not in err_userinfo
+    assert "Traceback" not in err_userinfo
+
+    async def raise_invalid_url(self: object, _target_url: str) -> list[object]:
+        raise httpx.InvalidURL("bad url secret_tok")
+
+    monkeypatch.setattr(
+        "secsentinel.scanners.dast.engine.APIProber.probe_endpoint",
+        raise_invalid_url,
+    )
+    assert cli_main(["probe-url", "https://api.example.com/v1?api_key=leakMe123"]) == 1
+    err_invalid = capsys.readouterr().err
+    assert "URL inválida" in err_invalid
+    assert "secret_tok" not in err_invalid
+    assert "leakMe123" not in err_invalid
+    assert "Traceback" not in err_invalid
