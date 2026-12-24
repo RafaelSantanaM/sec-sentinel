@@ -33,6 +33,9 @@ DEFAULT_OSV_SEVERITY = SeverityLevel.HIGH
 DEFAULT_OSV_CVSS_SCORE = 7.5
 
 _VULN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CVE_ID_RE = re.compile(r"^CVE-\d{4}-\d{4,7}$")
+_MAX_OSV_ALIASES = 20
+_MAX_OSV_ALIAS_SCAN = 1000
 _NAMED_SEVERITY_SCORES: dict[str, tuple[SeverityLevel, float]] = {
     "CRITICAL": (SeverityLevel.CRITICAL, 9.5),
     "HIGH": (SeverityLevel.HIGH, 7.5),
@@ -291,6 +294,34 @@ def _deduplicate_and_cap(packages: Sequence[PinnedPackage]) -> list[PinnedPackag
     return unique
 
 
+def _extract_osv_cve_ids(
+    raw_vuln: dict[str, object],
+    detail: dict[str, object] | None = None,
+) -> tuple[str, ...]:
+    """
+    Extrai CVEs válidos unindo `id` e `aliases` de `raw_vuln` e `detail`:
+    limita varredura bruta a 1000 itens por lista, filtra `CVE-*` primeiro, ordena e
+    só então aplica o teto `_MAX_OSV_ALIASES` (20).
+    """
+    cves: set[str] = set()
+    sources = (raw_vuln, detail) if detail is not None else (raw_vuln,)
+    for src in sources:
+        raw_id = src.get("id")
+        if isinstance(raw_id, str):
+            norm_id = raw_id.strip().upper()
+            if _CVE_ID_RE.fullmatch(norm_id) is not None:
+                cves.add(norm_id)
+        aliases = src.get("aliases")
+        if isinstance(aliases, list):
+            for item in aliases[:_MAX_OSV_ALIAS_SCAN]:
+                if not isinstance(item, str):
+                    continue
+                norm_alias = item.strip().upper()
+                if _CVE_ID_RE.fullmatch(norm_alias) is not None:
+                    cves.add(norm_alias)
+    return tuple(sorted(cves)[:_MAX_OSV_ALIASES])
+
+
 def _build_osv_findings(
     matched_pairs: Sequence[tuple[PinnedPackage, dict[str, object]]],
     enriched: dict[str, dict[str, object]],
@@ -341,6 +372,7 @@ def _build_osv_findings(
                 cwe_id="CWE-1395",
                 owasp_category="A03:2025",
                 cvss_vector=cvss_vector,
+                cve_ids=_extract_osv_cve_ids(raw_vuln, detail),
             )
         )
     return findings

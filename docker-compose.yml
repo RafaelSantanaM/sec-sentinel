@@ -55,7 +55,7 @@ services:
         condition: service_healthy
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:noexec,nosuid,nodev,size=64m
     cap_drop:
       - ALL
     security_opt:
@@ -77,8 +77,11 @@ services:
       POSTGRES_HOST: db
       POSTGRES_PORT: 5432
       REDIS_URL: redis://redis:6379/0
+      SECSENTINEL_INTEL_DIR: /var/lib/secsentinel/intel
     ports:
       - "127.0.0.1:8000:8000"
+    volumes:
+      - inteldata:/var/lib/secsentinel/intel:ro
     depends_on:
       db:
         condition: service_healthy
@@ -100,7 +103,7 @@ services:
       start_period: 5s
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:noexec,nosuid,nodev,size=64m
     cap_drop:
       - ALL
     security_opt:
@@ -122,6 +125,9 @@ services:
       POSTGRES_HOST: db
       POSTGRES_PORT: 5432
       REDIS_URL: redis://redis:6379/0
+      SECSENTINEL_INTEL_DIR: /var/lib/secsentinel/intel
+    volumes:
+      - inteldata:/var/lib/secsentinel/intel
     depends_on:
       db:
         condition: service_healthy
@@ -131,7 +137,7 @@ services:
         condition: service_completed_successfully
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:noexec,nosuid,nodev,size=64m
     cap_drop:
       - ALL
     security_opt:
@@ -144,9 +150,59 @@ services:
     networks:
       - backend-net
 
+  beat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: secsentinel-app:latest
+    container_name: secsentinel-beat
+    restart: unless-stopped
+    command:
+      [
+        "celery",
+        "-A",
+        "secsentinel.worker.celery_app:celery_app",
+        "beat",
+        "--loglevel=info",
+        "--schedule=/var/lib/secsentinel/beat/celerybeat-schedule",
+      ]
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_PORT: 5432
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - beatdata:/var/lib/secsentinel/beat
+    depends_on:
+      redis:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import glob, sys; ok = False\nfor p in glob.glob('/proc/[0-9]*/cmdline'):\n  try:\n    c = open(p, 'rb').read()\n  except OSError:\n    continue\n  if b'celery' in c and b'beat' in c:\n    ok = True; break\nsys.exit(0 if ok else 1)",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - backend-net
+
 volumes:
   pgdata:
   redisdata:
+  inteldata:
+  beatdata:
 
 networks:
   backend-net:

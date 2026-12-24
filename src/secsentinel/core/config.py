@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Literal
 
 from pydantic import PostgresDsn, SecretStr, ValidationInfo, computed_field, field_validator
@@ -33,6 +34,38 @@ class Settings(BaseSettings):
     POSTGRES_PORT: int = 5432
 
     REDIS_URL: str = "redis://127.0.0.1:6379/0"
+
+    SECSENTINEL_INTEL_DIR: str = ""
+    THREAT_INTEL_SYNC_ENABLED: bool = True
+    THREAT_INTEL_SYNC_INTERVAL_HOURS: int = 12
+    THREAT_INTEL_MAX_AGE_HOURS: int = 48
+
+    @field_validator("SECSENTINEL_INTEL_DIR")
+    @classmethod
+    def validate_secsentinel_intel_dir(cls, v: str) -> str:
+        """Rejeita bytes nulos e exige caminho absoluto quando configurado."""
+        if "\x00" in v:
+            raise ValueError("A variável SECSENTINEL_INTEL_DIR não pode conter bytes nulos.")
+        stripped = v.strip()
+        if stripped and not Path(stripped).is_absolute():
+            raise ValueError("A variável SECSENTINEL_INTEL_DIR deve ser um caminho absoluto.")
+        return v
+
+    @field_validator("THREAT_INTEL_SYNC_INTERVAL_HOURS")
+    @classmethod
+    def validate_intel_sync_interval(cls, v: int) -> int:
+        """Garante intervalo periódico de sincronização entre 1 e 168 horas."""
+        if not (1 <= v <= 168):
+            raise ValueError("THREAT_INTEL_SYNC_INTERVAL_HOURS deve estar entre 1 e 168.")
+        return v
+
+    @field_validator("THREAT_INTEL_MAX_AGE_HOURS")
+    @classmethod
+    def validate_intel_max_age(cls, v: int) -> int:
+        """Garante validade máxima de snapshot entre 1 e 8760 horas."""
+        if not (1 <= v <= 8760):
+            raise ValueError("THREAT_INTEL_MAX_AGE_HOURS deve estar entre 1 e 8760.")
+        return v
 
     @field_validator("JWT_SECRET_KEY")
     @classmethod

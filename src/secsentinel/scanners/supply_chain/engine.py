@@ -216,6 +216,7 @@ class _CompromisedAdvisory:
     summary: str
     ranges: tuple[_VersionRange, ...]
     in_cisa_kev: bool = False
+    cve_ids: tuple[str, ...] = ()
 
 
 _COMPROMISED_ADVISORIES: tuple[_CompromisedAdvisory, ...] = (
@@ -227,6 +228,7 @@ _COMPROMISED_ADVISORIES: tuple[_CompromisedAdvisory, ...] = (
         summary="React2Shell (RCE crítico em React Server Components, 19.0.0–19.2.0).",
         ranges=(_VersionRange(min_ver=(19, 0, 0, 0), max_ver=(19, 2, 0, 0)),),
         in_cisa_kev=True,
+        cve_ids=("CVE-2025-55182",),
     ),
     _CompromisedAdvisory(
         ecosystem="npm",
@@ -236,6 +238,7 @@ _COMPROMISED_ADVISORIES: tuple[_CompromisedAdvisory, ...] = (
         summary="React2Shell (RCE crítico em React Server Components, 19.0.0–19.2.0).",
         ranges=(_VersionRange(min_ver=(19, 0, 0, 0), max_ver=(19, 2, 0, 0)),),
         in_cisa_kev=True,
+        cve_ids=("CVE-2025-55182",),
     ),
     _CompromisedAdvisory(
         ecosystem="npm",
@@ -245,6 +248,7 @@ _COMPROMISED_ADVISORIES: tuple[_CompromisedAdvisory, ...] = (
         summary="React2Shell (RCE crítico em React Server Components, 19.0.0–19.2.0).",
         ranges=(_VersionRange(min_ver=(19, 0, 0, 0), max_ver=(19, 2, 0, 0)),),
         in_cisa_kev=True,
+        cve_ids=("CVE-2025-55182",),
     ),
     _CompromisedAdvisory(
         ecosystem="npm",
@@ -262,6 +266,7 @@ _COMPROMISED_ADVISORIES: tuple[_CompromisedAdvisory, ...] = (
             _VersionRange(min_ver=(16, 0, 0, 0), max_ver=(16, 0, 6, 0)),
         ),
         in_cisa_kev=True,
+        cve_ids=("CVE-2025-66478",),
     ),
     _CompromisedAdvisory(
         ecosystem="npm",
@@ -270,6 +275,7 @@ _COMPROMISED_ADVISORIES: tuple[_CompromisedAdvisory, ...] = (
         advisory_ref="CanisterSprawl-2026",
         summary="Pacote npm comprometido (campanha wormable CanisterSprawl 2026).",
         ranges=(_VersionRange(),),
+        cve_ids=(),
     ),
     _CompromisedAdvisory(
         ecosystem="npm",
@@ -278,6 +284,7 @@ _COMPROMISED_ADVISORIES: tuple[_CompromisedAdvisory, ...] = (
         advisory_ref="Axios-Dropper-2026-03",
         summary="Pacote npm malicioso (dropper RAT da cadeia de suprimentos Axios mar/2026).",
         ranges=(_VersionRange(),),
+        cve_ids=(),
     ),
     _CompromisedAdvisory(
         ecosystem="PyPI",
@@ -286,6 +293,7 @@ _COMPROMISED_ADVISORIES: tuple[_CompromisedAdvisory, ...] = (
         advisory_ref="CVE-2026-59821/59822",
         summary="Versão afetada por falhas críticas e comprometimento supply chain mar/2026.",
         ranges=(_VersionRange(max_ver=(1, 82, 7, 0), max_inclusive=False),),
+        cve_ids=("CVE-2026-59821", "CVE-2026-59822"),
     ),
     _CompromisedAdvisory(
         ecosystem="PyPI",
@@ -295,12 +303,26 @@ _COMPROMISED_ADVISORIES: tuple[_CompromisedAdvisory, ...] = (
         summary="Versão crítica vulnerável do Langflow (< 1.4.0).",
         ranges=(_VersionRange(max_ver=(1, 4, 0, 0), max_inclusive=False),),
         in_cisa_kev=True,
+        cve_ids=("CVE-2026-9202",),
     ),
 )
 
 _ADVISORY_INDEX: dict[tuple[str, str], _CompromisedAdvisory] = {
     (adv.ecosystem, adv.package): adv for adv in _COMPROMISED_ADVISORIES
 }
+
+
+def get_known_advisory_cve_ids() -> tuple[str, ...]:
+    """Retorna todos os CVEs válidos referenciados nos advisories embutidos, ordenados."""
+    return tuple(
+        sorted(
+            {
+                cve_id
+                for advisory in _COMPROMISED_ADVISORIES
+                for cve_id in advisory.cve_ids
+            }
+        )
+    )
 
 
 def _normalize_posix_path(file_path: str) -> str:
@@ -675,16 +697,26 @@ def _build_toml_line_index(content: str) -> tuple[dict[str, int], dict[str, int]
             if multiline_delim is not None or i >= length:
                 continue
 
+        has_backslash = "\\" in line
+
         # Extrai chaves no início da linha antes de '=' (fora de comentários/tabelas).
         stripped = line.lstrip(" \t")
-        if i == 0 and stripped and not stripped.startswith(("#", "[")):
+        if i == 0 and stripped and not stripped.startswith(("#", "[")) and "=" in stripped:
             eq_pos = -1
             in_q: str | None = None
             k = 0
-            while k < len(stripped):
+            stripped_len = len(stripped)
+            while k < stripped_len:
                 ch = stripped[k]
                 if in_q is not None:
-                    if in_q == '"' and ch == "\\" and k + 1 < len(stripped):
+                    if in_q == "'" or not has_backslash:
+                        close_q = stripped.find(in_q, k)
+                        if close_q == -1:
+                            break
+                        in_q = None
+                        k = close_q + 1
+                        continue
+                    if ch == "\\" and k + 1 < stripped_len:
                         k += 2
                         continue
                     if ch == in_q:
@@ -709,12 +741,17 @@ def _build_toml_line_index(content: str) -> tuple[dict[str, int], dict[str, int]
 
         # Varredura linear única de strings entre aspas na linha (sem regex backtracking).
         while i < length:
-            ch = line[i]
-            if ch == "#":
+            next_dq = line.find('"', i)
+            next_sq = line.find("'", i)
+            next_hash = line.find("#", i)
+            candidates = [pos for pos in (next_dq, next_sq, next_hash) if pos != -1]
+            if not candidates:
                 break
-            if ch not in ('"', "'"):
-                i += 1
-                continue
+            next_pos = min(candidates)
+            if next_pos == next_hash:
+                break
+            i = next_pos
+            ch = line[i]
             triple = line[i : i + 3]
             if triple in ('"""', "'''"):
                 j = i + 3
@@ -723,7 +760,7 @@ def _build_toml_line_index(content: str) -> tuple[dict[str, int], dict[str, int]
                     close_pos = line.find(triple, j)
                     if close_pos == -1:
                         break
-                    if triple == '"""':
+                    if triple == '"""' and has_backslash:
                         bs = 0
                         p = close_pos - 1
                         while p >= 0 and line[p] == "\\":
@@ -742,10 +779,17 @@ def _build_toml_line_index(content: str) -> tuple[dict[str, int], dict[str, int]
 
             quote_char = ch
             start = i + 1
+            if quote_char == "'" or not has_backslash:
+                close_q = line.find(quote_char, start)
+                if close_q == -1:
+                    break
+                quoted_index.setdefault(line[start:close_q], lineno)
+                i = close_q + 1
+                continue
             j = start
             while j < length:
                 cur = line[j]
-                if quote_char == '"' and cur == "\\" and j + 1 < length:
+                if cur == "\\" and j + 1 < length:
                     j += 2
                     continue
                 if cur == quote_char:
@@ -1093,6 +1137,7 @@ def _check_compromised_package(
         cwe_id="CWE-1357",
         owasp_category="A03:2025",
         in_cisa_kev=advisory.in_cisa_kev,
+        cve_ids=advisory.cve_ids,
     )
 
 
