@@ -1,0 +1,150 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: secsentinel-default-deny
+  namespace: secsentinel
+  labels:
+    app.kubernetes.io/name: secsentinel
+    app.kubernetes.io/part-of: secsentinel-platform
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: secsentinel-api-netpol
+  namespace: secsentinel
+  labels:
+    app.kubernetes.io/name: secsentinel
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: secsentinel-platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: secsentinel
+      app.kubernetes.io/component: api
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Ajuste namespaceSelector/podSelector para os labels reais do seu Ingress Controller.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8000
+  egress:
+    # DNS (CoreDNS). Ajuste labels caso use NodeLocal DNSCache.
+    # UDP 5353 (mDNS) permanece intencionalmente fechado para evitar descoberta local indevida.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # PostgreSQL. Para banco externo/gerenciado, substitua por ipBlock /32 explícito — nunca omita 'to:'.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    # Redis. Para broker externo/gerenciado, substitua por ipBlock /32 explícito — nunca omita 'to:'.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: redis
+      ports:
+        - protocol: TCP
+          port: 6379
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: secsentinel-worker-netpol
+  namespace: secsentinel
+  labels:
+    app.kubernetes.io/name: secsentinel
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: secsentinel-platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: secsentinel
+      app.kubernetes.io/component: worker
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    # DNS (CoreDNS). Ajuste labels caso use NodeLocal DNSCache.
+    # UDP 5353 (mDNS) permanece intencionalmente fechado para evitar descoberta local indevida.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # PostgreSQL. Para banco externo/gerenciado, substitua por ipBlock /32 explícito — nunca omita 'to:'.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    # Redis. Para broker externo/gerenciado, substitua por ipBlock /32 explícito — nunca omita 'to:'.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: redis
+      ports:
+        - protocol: TCP
+          port: 6379
+    # Saída DAST / OSV restrita exclusivamente a IPs IPv4 públicos (anti-SSRF em camada de rede).
+    # Nota: em clusters dual-stack, adicione regras IPv6 explícitas com 'except:' para faixas reservadas.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 168.63.129.16/32
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.0.0.0/24
+              - 192.0.2.0/24
+              - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 198.51.100.0/24
+              - 203.0.113.0/24
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+              - 255.255.255.255/32
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443

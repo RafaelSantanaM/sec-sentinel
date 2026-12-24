@@ -35,6 +35,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: api
+          # Produção CD: fixe a imagem por digest imutável (@sha256:...) em vez de tag mutável.
           image: ghcr.io/secsentinel/secsentinel-app:0.1.0
           imagePullPolicy: IfNotPresent
           command: ["uvicorn", "secsentinel.main:app", "--host", "0.0.0.0", "--port", "8000"]
@@ -117,6 +118,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: worker
+          # Produção CD: fixe a imagem por digest imutável (@sha256:...) em vez de tag mutável.
           image: ghcr.io/secsentinel/secsentinel-app:0.1.0
           imagePullPolicy: IfNotPresent
           command:
