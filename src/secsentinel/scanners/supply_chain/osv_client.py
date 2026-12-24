@@ -8,8 +8,16 @@ import httpx
 
 from secsentinel.models.finding import ScannerCategory, SeverityLevel
 from secsentinel.scanners.base import RawFinding
-from secsentinel.scanners.sanitize import redact_and_sanitize, safe_json_loads
+from secsentinel.scanners.sanitize import (
+    redact_and_sanitize,
+    safe_json_loads,
+    sanitize_terminal_text,
+)
 from secsentinel.scanners.supply_chain.engine import PinnedPackage
+from secsentinel.services.cvss import (
+    calculate_cvss_v3_base_score,
+    parse_cvss_vector_score,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,15 +32,7 @@ USER_AGENT = "SecSentinel-SupplyChain/0.1"
 DEFAULT_OSV_SEVERITY = SeverityLevel.HIGH
 DEFAULT_OSV_CVSS_SCORE = 7.5
 
-_VULN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_CVSS_V3_PREFIX_RE = re.compile(r"^CVSS:3\.[01]/")
-
-_CVSS_AV: dict[str, float] = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}
-_CVSS_AC: dict[str, float] = {"L": 0.77, "H": 0.44}
-_CVSS_PR_U: dict[str, float] = {"N": 0.85, "L": 0.62, "H": 0.27}
-_CVSS_PR_C: dict[str, float] = {"N": 0.85, "L": 0.68, "H": 0.50}
-_CVSS_UI: dict[str, float] = {"N": 0.85, "R": 0.62}
-_CVSS_CIA: dict[str, float] = {"N": 0.0, "L": 0.22, "H": 0.56}
+_VULN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _NAMED_SEVERITY_SCORES: dict[str, tuple[SeverityLevel, float]] = {
     "CRITICAL": (SeverityLevel.CRITICAL, 9.5),
     "HIGH": (SeverityLevel.HIGH, 7.5),
@@ -62,54 +62,6 @@ def _parse_header_tokens(headers: httpx.Headers, header_name: str) -> list[str]:
     ]
 
 
-def _cvss_roundup(value: float) -> float:
-    """FIRST.org CVSS v3.1 Roundup com aritmética inteira para evitar drift IEEE-754."""
-    int_input = round(value * 100000)
-    if int_input % 10000 == 0:
-        return int_input / 100000.0
-    return (math.floor(int_input / 10000) + 1) / 10.0
-
-
-def calculate_cvss_v3_base_score(vector: str) -> float | None:
-    """Calcula o base score CVSS v3.0/v3.1 a partir do vetor padrão FIRST.org."""
-    cleaned = vector.strip()
-    if not _CVSS_V3_PREFIX_RE.match(cleaned):
-        return None
-    metrics: dict[str, str] = {}
-    for segment in cleaned.split("/")[1:]:
-        if ":" not in segment:
-            return None
-        key, val = segment.split(":", 1)
-        metrics[key] = val
-
-    try:
-        av = _CVSS_AV[metrics["AV"]]
-        ac = _CVSS_AC[metrics["AC"]]
-        scope = metrics["S"]
-        if scope not in ("U", "C"):
-            return None
-        pr = (_CVSS_PR_U if scope == "U" else _CVSS_PR_C)[metrics["PR"]]
-        ui = _CVSS_UI[metrics["UI"]]
-        c_val = _CVSS_CIA[metrics["C"]]
-        i_val = _CVSS_CIA[metrics["I"]]
-        a_val = _CVSS_CIA[metrics["A"]]
-    except KeyError:
-        return None
-
-    iss = 1.0 - ((1.0 - c_val) * (1.0 - i_val) * (1.0 - a_val))
-    if scope == "U":
-        impact = 6.42 * iss
-    else:
-        impact = 7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15)
-    if impact <= 0.0:
-        return 0.0
-
-    exploitability = 8.22 * av * ac * pr * ui
-    if scope == "U":
-        return _cvss_roundup(min(impact + exploitability, 10.0))
-    return _cvss_roundup(min(1.08 * (impact + exploitability), 10.0))
-
-
 def _score_to_severity(score: float) -> SeverityLevel:
     if score >= 9.0:
         return SeverityLevel.CRITICAL
@@ -122,59 +74,78 @@ def _score_to_severity(score: float) -> SeverityLevel:
     return SeverityLevel.INFO
 
 
-def _coerce_cvss_score(raw_value: object) -> float | None:
+def _coerce_cvss_score_and_vector(raw_value: object) -> tuple[float, str | None] | None:
     if isinstance(raw_value, bool):
         return None
     if isinstance(raw_value, (int, float)):
         candidate = float(raw_value)
+        vector_str: str | None = None
     elif isinstance(raw_value, str):
-        stripped = raw_value.strip()
+        if len(raw_value) > 512:
+            return None
+        stripped = raw_value.strip(" ")
         if not stripped:
             return None
-        vector_score = calculate_cvss_v3_base_score(stripped)
+        vector_score = parse_cvss_vector_score(raw_value)
         if vector_score is not None:
-            return vector_score
+            safe_vec = sanitize_terminal_text(stripped, max_len=512, single_line=True)
+            return vector_score, safe_vec
         if len(stripped) > 16:
             return None
         try:
             candidate = float(stripped)
         except ValueError:
             return None
+        vector_str = None
     else:
         return None
     if not math.isfinite(candidate):
         return None
-    return round(max(0.0, min(10.0, candidate)), 1)
+    return round(max(0.0, min(10.0, candidate)), 1), vector_str
 
 
-def _resolve_severity_and_score(vuln: dict[str, object]) -> tuple[SeverityLevel, float]:
+def _resolve_severity_score_and_vector(
+    vuln: dict[str, object],
+) -> tuple[SeverityLevel, float, str | None]:
     best_score: float | None = None
+    best_vector: str | None = None
     severity_entries = vuln.get("severity")
     if isinstance(severity_entries, list):
         for item in severity_entries:
             if not isinstance(item, dict):
                 continue
-            parsed = _coerce_cvss_score(item.get("score"))
-            if parsed is not None and (best_score is None or parsed > best_score):
-                best_score = parsed
+            raw_type = item.get("type")
+            if raw_type is not None:
+                if not isinstance(raw_type, str):
+                    continue
+                norm_type = raw_type.strip().upper()
+                if norm_type and not norm_type.startswith("CVSS"):
+                    continue
+            parsed = _coerce_cvss_score_and_vector(item.get("score"))
+            if parsed is None:
+                continue
+            score_val, vec_val = parsed
+            if best_score is None or score_val > best_score:
+                best_score = score_val
+                best_vector = vec_val
 
     if best_score is not None:
-        return _score_to_severity(best_score), best_score
+        return _score_to_severity(best_score), best_score, best_vector
 
     for container_key in ("database_specific", "ecosystem_specific"):
         container = vuln.get(container_key)
         if not isinstance(container, dict):
             continue
-        raw_num = _coerce_cvss_score(container.get("cvss_score"))
+        raw_num = _coerce_cvss_score_and_vector(container.get("cvss_score"))
         if raw_num is not None:
-            return _score_to_severity(raw_num), raw_num
+            return _score_to_severity(raw_num[0]), raw_num[0], raw_num[1]
         raw_label = container.get("severity")
         if isinstance(raw_label, str):
             mapped = _NAMED_SEVERITY_SCORES.get(raw_label.strip().upper())
             if mapped is not None:
-                return mapped
+                return mapped[0], mapped[1], None
 
-    return DEFAULT_OSV_SEVERITY, DEFAULT_OSV_CVSS_SCORE
+    return DEFAULT_OSV_SEVERITY, DEFAULT_OSV_CVSS_SCORE, None
 
 
 async def _read_bounded_json(
@@ -261,7 +232,9 @@ async def _enrich_vuln_details(
     *,
     max_enrich: int,
 ) -> dict[str, dict[str, object]]:
-    unique_valid = sorted({vid for vid in vuln_ids if _VULN_ID_RE.fullmatch(vid)})
+    unique_valid = sorted(
+        {vid for vid in vuln_ids if _VULN_ID_RE.fullmatch(vid) and ".." not in vid}
+    )
     if len(unique_valid) > max_enrich:
         logger.warning(
             "Enriquecimento OSV limitado a %d de %d IDs únicos.",
@@ -333,7 +306,7 @@ def _build_osv_findings(
         detail = enriched.get(vuln_id)
         merged: dict[str, object] = {**raw_vuln, **detail} if detail is not None else raw_vuln
 
-        severity, cvss_score = _resolve_severity_and_score(merged)
+        severity, cvss_score, cvss_vector = _resolve_severity_score_and_vector(merged)
         raw_summary = merged.get("summary")
         if not isinstance(raw_summary, str) or not raw_summary.strip():
             raw_details = merged.get("details")
@@ -367,6 +340,7 @@ def _build_osv_findings(
                 line_number=pkg.line_number,
                 cwe_id="CWE-1395",
                 owasp_category="A03:2025",
+                cvss_vector=cvss_vector,
             )
         )
     return findings

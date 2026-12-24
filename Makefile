@@ -1,4 +1,4 @@
-.PHONY: help setup up down seed test lint ci logs
+.PHONY: help setup up down seed test lint self-scan ci logs
 
 PYTHON := $(shell if [ -x .venv/bin/python ]; then echo ".venv/bin/python"; else echo "python3"; fi)
 COMPOSE := $(shell if docker compose version >/dev/null 2>&1; then echo "docker compose"; else echo "docker-compose"; fi)
@@ -58,7 +58,10 @@ lint: ## Executa análise estática (Ruff + Bandit Security Rules + MyPy Strict)
 	@$(PYTHON) -m ruff check .
 	@$(PYTHON) -m mypy src
 
-ci: lint test ## Executa localmente toda a esteira de Quality & Security Gate do GitHub Actions
+self-scan: ## Executa dogfooding offline do SecSentinel sobre o próprio diretório src/
+	@$(PYTHON) -m secsentinel.cli scan-dir src --format text --fail-on warn
+
+ci: lint test self-scan ## Executa localmente toda a esteira de Quality & Security Gate do GitHub Actions
 
 logs: ## Exibe os logs em tempo real da API e do Worker
 	@$(COMPOSE) logs -f api worker

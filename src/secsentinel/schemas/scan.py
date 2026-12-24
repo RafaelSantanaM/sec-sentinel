@@ -12,7 +12,7 @@ from secsentinel.scanners.network import (
     parse_http_target,
     parse_ip_literal,
 )
-from secsentinel.services.risk_engine import SecurityVerdict
+from secsentinel.services.risk_engine import PriorityTier, SecurityVerdict
 
 __all__ = [
     "BLOCKED_HOSTNAMES",
@@ -132,5 +132,8 @@ class ScanExecutiveReport(BaseModel):
     total_findings: int
     severity_breakdown: dict[str, int]
     category_breakdown: dict[str, int]
+    kev_findings_count: int = 0
+    max_epss_score: float | None = None
+    priority_tier: PriorityTier = PriorityTier.SCHEDULE
     created_at: datetime
     findings: list[FindingRead] = []

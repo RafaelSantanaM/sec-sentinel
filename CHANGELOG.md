@@ -7,7 +7,42 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
 ### Adicionado
+- **RiskEngine v2 (CVSS v4.0, EPSS, CISA KEV), `RT-14e`, `RT-15`, K8s Zero-Trust e Kit OSS — PR #6 (Onda 5):**
+  - Nova calculadora pura em stdlib `src/secsentinel/services/cvss.py` compartilhando
+    `calculate_cvss_v3_base_score()`, implementando `calculate_cvss_v4_base_score()` (validação
+    estrita das 11 métricas obrigatórias, rejeição de duplicatas/tokens inválidos/entradas `> 512`
+    chars, tolerância a métricas opcionais Threat/Env/Supplemental e grupos EQ1–EQ4 ancorados nos
+    vetores canônicos FIRST v4.0) e `parse_cvss_vector_score()`.
+  - `osv_client.py` reutiliza `services/cvss.py` (sem duplicar v3), aceita `CVSS_V4` e propaga
+    `cvss_vector` em `RawFinding`.
+  - Campos aditivos em `RawFinding` (`epss_score`, `in_cisa_kev`, `cvss_vector`) e marcação
+    `in_cisa_kev=True` para advisories CISA KEV confirmados (`react-server-dom-*` /
+    `CVE-2025-55182`, `next` / `CVE-2025-66478`, `langflow` / `CVE-2026-9202`).
+  - `RiskEngine` v2 com `PriorityTier` (`immediate_kev`, `fix_first`, `fix_next`, `monitor`,
+    `schedule`), `kev_findings_count`, `max_epss_score`, sanitização estrita de EPSS
+    (rejeita `bool`, `NaN`, `Inf`, `-Inf`, `< 0` e `> 1`) e compatibilidade retroativa 100%
+    quando não há sinais KEV/EPSS.
+  - Propagação aditiva em `ScanExecutiveReport`, `ScanService` e CLI `local_scanner.py`
+    (JSON e texto com `Prioridade`, `[CISA KEV]` e `EPSS: X.XX`).
+  - `RT-14e`: substituição de `_find_literal_line()` (`O(D × L)`) por índices lineares de
+    passagem única (`_build_toml_line_index` e `_build_json_key_line_index`, `O(L + D)`) em
+    `scanners/supply_chain/engine.py`.
+  - `RT-15`: helper `_clean_db_text()` em `ScanRepository` removendo bytes `\x00` antes do
+    truncamento de persistência, além de `batch_alter_table(..., recreate="always")` em SQLite
+    e guarda *fail-closed* no `downgrade()` de `d4e8f1a2b3c4_widen_finding_file_path.py`.
+  - `k8s/networkpolicy.yaml` (default-deny, `api` ingress `8000` + egress DNS/DB/Redis,
+    `worker` sem ingress + egress HTTP/HTTPS público bloqueando faixas privadas/metadata/CGNAT)
+    e comentário em `k8s/deployment.yaml` orientando pinagem por `@sha256:...`.
+  - Alvo `make self-scan` (`scan-dir src --format text --fail-on warn`) integrado a `make ci`.
+  - Kit Open Source: `LICENSE` (MIT), `SECURITY.md`, `CONTRIBUTING.md`,
+    `docs/adr/0005-risk-engine-v2-k8s-netpol-and-oss-release.md` e `README.md` atualizado.
+  - Suíte `tests/unit/test_cvss_and_risk_v2.py` cobrindo CVSS v3/v4, `RiskEngine` v2, KEV,
+    `local_scanner`, `RT-14e`, `RT-15` e `k8s/networkpolicy.yaml`.
+  - Nota: `.github/workflows/ci.yml` mantido inalterado neste PR por restrição de escopo
+    `workflow` do token GitHub (patch separado).
 - **Supply Chain / SCA (Motor 4), `ENVIRONMENT` Fail-Closed e Baseline `RT-14` — PR #5 (Onda 4):**
   - `ScannerCategory.SUPPLY_CHAIN = "supply_chain"` em `src/secsentinel/models/finding.py` com
     migração Alembic reversível `alembic/versions/e7f9a1b2c3d5_add_supply_chain_category.py`.

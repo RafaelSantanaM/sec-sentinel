@@ -213,6 +213,9 @@ class ScanService:
             total_findings=assessment.total_findings,
             severity_breakdown=assessment.severity_breakdown,
             category_breakdown=assessment.category_breakdown,
+            kev_findings_count=assessment.kev_findings_count,
+            max_epss_score=assessment.max_epss_score,
+            priority_tier=assessment.priority_tier,
             created_at=scan.created_at,
             findings=[FindingRead.model_validate(f) for f in sorted_finding_models],
         )
