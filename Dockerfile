@@ -50,6 +50,10 @@ COPY --chown=10001:10001 alembic.ini ./alembic.ini
 COPY --chown=10001:10001 alembic ./alembic
 COPY --chown=10001:10001 src ./src
 
+RUN mkdir -p /var/lib/secsentinel/intel /var/lib/secsentinel/beat && \
+    chown 10001:10001 /var/lib/secsentinel/intel /var/lib/secsentinel/beat && \
+    chmod 700 /var/lib/secsentinel/intel /var/lib/secsentinel/beat
+
 USER 10001:10001
 
 EXPOSE 8000

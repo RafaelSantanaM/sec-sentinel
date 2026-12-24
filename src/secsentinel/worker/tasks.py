@@ -1,16 +1,54 @@
 import asyncio
 import logging
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+import redis
+from redis.exceptions import RedisError
+
+from secsentinel.core.config import settings
 from secsentinel.db.session import AsyncSessionLocal, engine
+from secsentinel.intel.feeds import (
+    ThreatIntelSyncError,
+    ThreatIntelSyncLockedError,
+    sync_threat_intel,
+)
+from secsentinel.intel.store import ThreatIntelStoreError
 from secsentinel.repositories.scan_repo import ScanRepository
 from secsentinel.scanners.base import RawFinding
+from secsentinel.scanners.sanitize import sanitize_terminal_text
 from secsentinel.services.risk_engine import calculate_risk_assessment
 from secsentinel.services.scan_service import ScanService
 from secsentinel.worker.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
+
+_INTEL_SYNC_LOCK_KEY = "secsentinel:intel:sync:lock"
+_RELEASE_LOCK_LUA = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then "
+    "return redis.call('del', KEYS[1]) else return 0 end"
+)
+
+
+def _configured_intel_dir() -> Path | None:
+    raw = settings.SECSENTINEL_INTEL_DIR.strip()
+    return Path(raw) if raw else None
+
+
+def _release_redis_sync_lock(lock_token: str) -> None:
+    client = redis.Redis.from_url(
+        settings.REDIS_URL,
+        socket_connect_timeout=2.0,
+        socket_timeout=2.0,
+    )
+    try:
+        client.eval(_RELEASE_LOCK_LUA, 1, _INTEL_SYNC_LOCK_KEY, lock_token)
+    except (RedisError, OSError) as exc:
+        safe_msg = sanitize_terminal_text(type(exc).__name__, max_len=64, single_line=True)
+        logger.warning("Falha ao liberar lock Redis de threat intel: %s", safe_msg)
+    finally:
+        client.close()
 
 
 async def _run_scan_pipeline_async(
@@ -21,7 +59,10 @@ async def _run_scan_pipeline_async(
     try:
         async with AsyncSessionLocal() as session:
             scan_repo = ScanRepository(session)
-            scan_service = ScanService(scan_repo=scan_repo)
+            scan_service = ScanService(
+                scan_repo=scan_repo,
+                intel_dir=_configured_intel_dir(),
+            )
             scan = await scan_service.execute_scan_pipeline(
                 scan_id=scan_id,
                 code_snippet=code_snippet,
@@ -80,3 +121,47 @@ def execute_security_scan_task(
             code_snippet=code_snippet,
         )
     )
+
+
+@celery_app.task(  # type: ignore[untyped-decorator]
+    name="secsentinel.sync_threat_intel",
+    bind=True,
+    ignore_result=True,
+    soft_time_limit=120,
+    time_limit=150,
+)
+def sync_threat_intel_task(
+    self: Any,
+    include_epss: bool = True,
+    lock_token: str | None = None,
+) -> dict[str, Any]:
+    """
+    Task periódica/manual executada pelo Celery Worker:
+    Sincroniza feeds oficiais CISA KEV e FIRST EPSS sem expor caminhos internos (CWE-209).
+    """
+    logger.info("Iniciando sincronização de threat intelligence (include_epss=%s)", include_epss)
+    try:
+        report = asyncio.run(
+            sync_threat_intel(
+                intel_dir=_configured_intel_dir(),
+                include_epss=include_epss,
+            )
+        )
+    except ThreatIntelSyncLockedError:
+        logger.info("Sincronização ignorada: outra execução já detém o lock.")
+        return {"status": "skipped", "reason": "sync_already_running"}
+    except (ThreatIntelSyncError, ThreatIntelStoreError, OSError) as exc:
+        safe_err = sanitize_terminal_text(str(exc), max_len=240, single_line=True)
+        logger.error("Falha na sincronização de threat intelligence: %s", safe_err)
+        raise RuntimeError("Falha ao sincronizar feeds de threat intelligence.") from None
+    finally:
+        if lock_token:
+            _release_redis_sync_lock(lock_token)
+
+    return {
+        "updated_at": report.updated_at,
+        "cisa_kev_count": report.cisa_kev_count,
+        "epss_count": report.epss_count,
+        "sha256": report.sha256,
+        "warnings": list(report.warnings),
+    }
