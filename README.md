@@ -6,7 +6,7 @@
 [![SQLAlchemy 2.0](https://img.shields.io/badge/SQLAlchemy-2.0%20Async-D71F00)](https://www.sqlalchemy.org/)
 [![Docker & K8s Ready](https://img.shields.io/badge/Cloud%20Native-Docker%20%2B%20Kubernetes-2496ED?logo=kubernetes&logoColor=white)](k8s/)
 
-**SecSentinel** é uma plataforma assíncrona de automação de segurança (**AppSec / DevSecOps**) projetada para auditar Pull Requests e APIs REST em tempo real. Combina três motores independentes de análise (**Secret Scanning por Entropia de Shannon**, **SAST via Python AST** e **Mini-DAST API Prober**) com um motor de cálculo de risco baseado no **Princípio do Elo Mais Fraco (CVSS v3.1)** para atuar como **Quality Gate automatizado (`PASS` / `WARN` / `BLOCK`)** em esteiras de CI/CD.
+**SecSentinel** é uma plataforma assíncrona de automação de segurança (**AppSec / DevSecOps**) projetada para auditar Pull Requests, APIs REST e cadeias de suprimentos. Combina quatro motores independentes de análise (**Secret Scanning por Entropia de Shannon**, **SAST via Python AST**, **Mini-DAST API Prober** e **Supply Chain / SCA**) com um motor de cálculo de risco baseado no **Princípio do Elo Mais Fraco (CVSS v3.1)** para atuar como **Quality Gate automatizado (`PASS` / `WARN` / `BLOCK`)** em esteiras de CI/CD.
 
 ---
 
@@ -64,7 +64,7 @@ flowchart LR
 
 ---
 
-## 🔬 Os 3 Motores de Segurança e o Motor de Risco
+## 🔬 Os 4 Motores de Segurança e o Motor de Risco
 
 ### 1. Motor de Detecção de Credenciais (`scanners/secrets/engine.py`)
 - **Assinaturas Determinísticas 2026 (Regex *ReDoS-safe*):** Detecta AWS Access Keys (`AKIA...`), GitHub Classic e Fine-Grained Tokens (`ghp_...`, `github_pat_...`), chaves de IA (**OpenAI** `sk-proj-`/`sk-svcacct-`/`sk-admin-`/legado `T3BlbkFJ`, **Anthropic** `sk-ant-api03-`, **Google/Gemini** `AIza...`, **Hugging Face** `hf_...`), tokens de pacotes (**PyPI** `pypi-...`, **npm** `npm_...`), **URIs de Banco/Cache** com senha embutida (`postgres`, `mysql`, `mongodb`, `redis`/`rediss`, ignorando placeholders conhecidos), Slack Tokens, Stripe Live Keys e blocos de chaves privadas (`RSA`/`OPENSSH`/`EC`).
@@ -95,7 +95,15 @@ flowchart LR
   - **Higiene de Sessão e Cache (ASVS 5.0 V7):** Inspeciona flags `Secure`, `HttpOnly` e `SameSite` em `Set-Cookie` sem jamais registrar valores (`DAST-COOKIE-001`, CVSS `5.4`) e exige `Cache-Control: no-store` sem `public` em respostas `2xx` com sessão/auth (`DAST-CACHE-001`, CVSS `4.3`).
   - **Sonda de Bypass JWT `alg: none` e Descoberta:** Testa rejeição de JWT sem assinatura (`DAST-JWT-001`, CVSS `9.8`), exposição de `/openapi.json`, `/swagger.json` e `/docs` (`DAST-DISC-001`, CVSS `5.3`) e introspecção GraphQL em `/graphql` (`DAST-DISC-002`, CVSS `5.3`).
 
-### 4. Motor de Cálculo de Risco e CI/CD Gate (`services/risk_engine.py`)
+### 4. Motor Supply Chain / SCA (`scanners/supply_chain/`)
+- **Auditoria Offline (`engine.py` — puro stdlib, sem `pyyaml`):**
+  - **GitHub Actions (`.github/workflows/*.yml|.yaml`):** detecta actions sem pinagem por commit SHA-1 de 40 caracteres (`SCA-GHA-001`), interpolação de contextos externos em `run:` (`SCA-GHA-002`) e `permissions: write-all` (`SCA-GHA-003`).
+  - **Manifestos Python (`requirements*.txt`, `pyproject.toml`) e Node (`package.json`):** detecta pacotes sem versão, curingas `*`, `latest`, origens `http://`/`git+http://` ou VCS `@main`/`@master` (`SCA-DEP-001`), preservando limites mínimos válidos (`>=`) em `pyproject.toml`.
+  - **Pacotes Comprometidos/Críticos 2025–2026 (`SCA-COMP-001`, `CWE-1357`):** base offline com normalização PEP 503 e comparação semver por intervalos cobrindo React2Shell (`CVE-2025-55182`), Next.js RSC (`CVE-2025-66478`), `pgserve`, `plain-crypto-js`, `litellm` e `langflow`.
+  - **Lifecycle Hooks npm (`SCA-NPM-001`, `CWE-506`):** identifica `preinstall`/`install`/`postinstall`/`prepare` com indicadores de download ou execução remota/shell.
+- **Enriquecimento Online Opt-In (`osv_client.py`):** consulta `https://api.osv.dev/v1/querybatch` apenas com `--check-osv` (`follow_redirects=False`, `trust_env=False`, `Accept-Encoding: identity`, bloqueio de compressão e teto bruto de `512 KiB`, mapeado como `SCA-OSV-001`).
+
+### 5. Motor de Cálculo de Risco e CI/CD Gate (`services/risk_engine.py`)
 - Aplica o **Princípio do Elo Mais Fraco (*Worst-Case Base + Cumulative Penalty*)**: parte do maior CVSS detectado e soma penalidades cumulativas ponderadas por severidade (teto `10.0`), evitando que falhas informativas diluam falhas críticas.
 - Emite o veredito de esteira (`SecurityVerdict`): **`PASS`**, **`WARN`** ou **`BLOCK`**.
 
@@ -103,14 +111,17 @@ flowchart LR
 
 ## 💻 CLI Offline (`scan-dir` e `probe-url` — Dogfooding sem `.env`)
 
-O módulo `secsentinel.scanners.local_scanner` e os subcomandos `scan-dir` e `probe-url` em `secsentinel.cli` executam auditoria local (**Secrets + SAST Python AST**) e sondagem ativa Mini-DAST sem exigir `.env`, `JWT_SECRET_KEY`, PostgreSQL ou Redis. A travessia não segue symlinks (`followlinks=False`), valida contenção no diretório alvo, ignora arquivos binários, aplica limite de **512 KB** por arquivo e suporta baseline auditável `.secsentinel-ignore.json` (*fail-closed*, com `owner`, `reason` e `expires_at`).
+O módulo `secsentinel.scanners.local_scanner` e os subcomandos `scan-dir` e `probe-url` em `secsentinel.cli` executam auditoria local (**Secrets + SAST Python AST + Supply Chain/SCA**) e sondagem ativa Mini-DAST sem exigir `.env`, `JWT_SECRET_KEY`, PostgreSQL ou Redis. A travessia não segue symlinks (`followlinks=False`), valida contenção no diretório alvo, ignora arquivos binários, aplica limite de **512 KB** por arquivo e suporta baseline auditável `.secsentinel-ignore.json` (*fail-closed*, lookup `O(F + E)` e política opcional `--max-baseline-days`).
 
 ```bash
 # Varredura legível no terminal (retorna exit code 1 se veredito == BLOCK)
 python -m secsentinel.cli scan-dir .
 
-# Saída estruturada em JSON ignorando testes, baseline explícito e falhando em WARN
-python -m secsentinel.cli scan-dir . --format json --exclude tests --ignore-file .secsentinel-ignore.json --fail-on warn
+# Saída estruturada em JSON ignorando testes, baseline com TTL máximo e falhando em WARN
+python -m secsentinel.cli scan-dir . --format json --exclude tests --ignore-file .secsentinel-ignore.json --max-baseline-days 90 --fail-on warn
+
+# Enriquecimento online opt-in de dependências fixadas via api.osv.dev
+python -m secsentinel.cli scan-dir . --check-osv --fail-on block
 
 # Modo apenas relatório (sempre exit code 0 quando o diretório é válido)
 python -m secsentinel.cli scan-dir ./src --fail-on none
