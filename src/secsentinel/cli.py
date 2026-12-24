@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import json
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -60,6 +62,13 @@ async def create_admin_user(
             hashed_password=hashed,
             role=UserRole.ADMIN,
         )
+
+
+def _parse_intel_dir(raw: str) -> Path:
+    stripped = raw.strip()
+    if not stripped or "\x00" in raw:
+        raise argparse.ArgumentTypeError("Caminho --intel-dir inválido ou vazio.")
+    return Path(stripped)
 
 
 def _should_fail(verdict: SecurityVerdict, fail_on: str) -> bool:
@@ -133,6 +142,88 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Validade máxima permitida (em dias, >= 1) para entradas de baseline.",
     )
+    scan_dir_parser.add_argument(
+        "--intel-dir",
+        type=_parse_intel_dir,
+        default=None,
+        help="Diretório local contendo o snapshot de threat intelligence (CISA KEV / EPSS).",
+    )
+    scan_dir_parser.add_argument(
+        "--no-intel",
+        action="store_true",
+        default=False,
+        help="Desabilita o enriquecimento offline via snapshot de threat intelligence.",
+    )
+
+    sync_intel_parser = subparsers.add_parser(
+        "sync-intel",
+        help="Sincroniza feeds oficiais CISA KEV e FIRST EPSS em um snapshot local verificado.",
+    )
+    sync_intel_parser.add_argument(
+        "--intel-dir",
+        type=_parse_intel_dir,
+        default=None,
+        help="Diretório de destino para o snapshot de threat intelligence.",
+    )
+    sync_intel_parser.add_argument(
+        "--no-epss",
+        action="store_true",
+        default=False,
+        help="Sincroniza apenas o catálogo CISA KEV, ignorando a consulta FIRST EPSS.",
+    )
+    sync_intel_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=15.0,
+        help="Timeout de requisição em segundos (1.0 a 60.0, padrão: 15.0).",
+    )
+    sync_intel_parser.add_argument(
+        "--strict-epss",
+        action="store_true",
+        default=False,
+        help="Encerra com erro caso a consulta FIRST EPSS falhe.",
+    )
+    sync_intel_parser.add_argument(
+        "--allow-shrink",
+        action="store_true",
+        default=False,
+        help="Permite gravar snapshot mesmo se o catálogo CISA KEV reduzir mais de 50%%.",
+    )
+    sync_intel_parser.add_argument(
+        "--format",
+        choices=["text", "json"],
+        default="text",
+        help="Formato de saída do relatório de sincronização (padrão: text).",
+    )
+
+    intel_status_parser = subparsers.add_parser(
+        "intel-status",
+        help="Exibe o status offline do snapshot local de threat intelligence.",
+    )
+    intel_status_parser.add_argument(
+        "--intel-dir",
+        type=_parse_intel_dir,
+        default=None,
+        help="Diretório local contendo o snapshot de threat intelligence.",
+    )
+    intel_status_parser.add_argument(
+        "--max-age-hours",
+        type=int,
+        default=48,
+        help="Idade máxima em horas para considerar o snapshot FRESH (1 a 8760, padrão: 48).",
+    )
+    intel_status_parser.add_argument(
+        "--fail-if-stale",
+        action="store_true",
+        default=False,
+        help="Encerra com código 1 quando o snapshot estiver MISSING ou STALE.",
+    )
+    intel_status_parser.add_argument(
+        "--format",
+        choices=["text", "json"],
+        default="text",
+        help="Formato de saída do status (padrão: text).",
+    )
 
     probe_url_parser = subparsers.add_parser(
         "probe-url",
@@ -166,6 +257,149 @@ def build_parser() -> argparse.ArgumentParser:
         help="Desabilita sondas de descoberta (/openapi.json, /swagger.json, /docs, /graphql).",
     )
     return parser
+
+
+def _run_sync_intel(args: argparse.Namespace) -> int:
+    timeout = float(args.timeout)
+    if not math.isfinite(timeout) or not (1.0 <= timeout <= 60.0):
+        sys.stderr.write("Erro: --timeout deve estar entre 1.0 e 60.0 segundos.\n")
+        return 1
+
+    from secsentinel.intel.store import ThreatIntelStoreError
+
+    try:
+        from secsentinel.intel.feeds import ThreatIntelSyncError, sync_threat_intel
+    except ImportError:
+        sys.stderr.write(
+            "Erro: dependência de rede ('httpx') indisponível para sync-intel.\n"
+        )
+        return 1
+
+    try:
+        report = asyncio.run(
+            sync_threat_intel(
+                intel_dir=args.intel_dir,
+                include_epss=not bool(args.no_epss),
+                timeout_seconds=timeout,
+                allow_shrink=bool(args.allow_shrink),
+                strict_epss=bool(args.strict_epss),
+            )
+        )
+    except (ThreatIntelSyncError, ThreatIntelStoreError) as exc:
+        safe_err = sanitize_terminal_text(str(exc), max_len=240, single_line=True)
+        sys.stderr.write(f"Erro ao sincronizar threat intelligence: {safe_err}\n")
+        return 1
+
+    if args.format == "json":
+        payload = {
+            "updated_at": report.updated_at,
+            "cisa_kev_count": report.cisa_kev_count,
+            "epss_count": report.epss_count,
+            "snapshot_path": sanitize_terminal_text(report.snapshot_path, single_line=True),
+            "sha256": report.sha256,
+            "warnings": [sanitize_terminal_text(w, single_line=True) for w in report.warnings],
+        }
+        sys.stdout.write(f"{json.dumps(payload, indent=2, ensure_ascii=False)}\n")
+    else:
+        for warn in report.warnings:
+            sys.stderr.write(f"Aviso: {sanitize_terminal_text(warn, single_line=True)}\n")
+        safe_path = sanitize_terminal_text(report.snapshot_path, single_line=True)
+        lines = [
+            "SecSentinel Threat Intelligence Sync",
+            f"Atualizado em      : {sanitize_terminal_text(report.updated_at, single_line=True)}",
+            f"Entradas CISA KEV  : {report.cisa_kev_count}",
+            f"Entradas FIRST EPSS: {report.epss_count}",
+            f"SHA-256            : {sanitize_terminal_text(report.sha256, single_line=True)}",
+            f"Snapshot           : {safe_path}",
+        ]
+        sys.stdout.write("\n".join(lines) + "\n")
+    return 0
+
+
+def _run_intel_status(args: argparse.Namespace) -> int:
+    max_age_hours = int(args.max_age_hours)
+    if not (1 <= max_age_hours <= 8760):
+        sys.stderr.write("Erro: --max-age-hours deve estar entre 1 e 8760.\n")
+        return 1
+
+    from secsentinel.intel.store import (
+        ThreatIntelStore,
+        ThreatIntelStoreError,
+        get_default_intel_dir,
+    )
+
+    status_label = "MISSING"
+    updated_at: str | None = None
+    kev_count = 0
+    epss_count = 0
+    sources: list[str] = []
+    sha256_val: str | None = None
+    exit_code = 0
+    error_note: str | None = None
+
+    try:
+        effective_dir = (
+            args.intel_dir if args.intel_dir is not None else get_default_intel_dir()
+        )
+        snapshot = (
+            None
+            if effective_dir is None
+            else ThreatIntelStore(effective_dir).load_snapshot()
+        )
+    except (ThreatIntelStoreError, OSError) as exc:
+        status_label = "CORRUPTED"
+        error_note = sanitize_terminal_text(str(exc), max_len=240, single_line=True)
+        exit_code = 1
+    else:
+        if snapshot is None:
+            status_label = "MISSING"
+            exit_code = 1 if args.fail_if_stale else 0
+        else:
+            updated_at = snapshot.metadata.updated_at
+            kev_count = snapshot.metadata.cisa_kev_count
+            epss_count = snapshot.metadata.epss_count
+            sources = list(snapshot.metadata.sources)
+            sha256_val = snapshot.metadata.sha256
+            if snapshot.is_stale(max_age_hours=max_age_hours):
+                status_label = "STALE"
+                exit_code = 1 if args.fail_if_stale else 0
+            else:
+                status_label = "FRESH"
+                exit_code = 0
+
+    if error_note is not None:
+        sys.stderr.write(f"Erro no snapshot de threat intelligence: {error_note}\n")
+
+    if args.format == "json":
+        payload = {
+            "status": status_label.lower(),
+            "updated_at": updated_at,
+            "cisa_kev_count": kev_count,
+            "epss_count": epss_count,
+            "sources": sources,
+            "sha256": sha256_val,
+            "max_age_hours": max_age_hours,
+        }
+        sys.stdout.write(f"{json.dumps(payload, indent=2, ensure_ascii=False)}\n")
+    else:
+        safe_updated = (
+            sanitize_terminal_text(updated_at, single_line=True) if updated_at else "-"
+        )
+        safe_sha = (
+            sanitize_terminal_text(sha256_val, single_line=True) if sha256_val else "-"
+        )
+        lines = [
+            "SecSentinel Threat Intelligence Status",
+            f"Status             : {status_label}",
+            f"Atualizado em      : {safe_updated}",
+            f"Entradas CISA KEV  : {kev_count}",
+            f"Entradas FIRST EPSS: {epss_count}",
+            f"Fontes             : {', '.join(sources) if sources else '-'}",
+            f"SHA-256            : {safe_sha}",
+            f"Validade (horas)   : {max_age_hours}",
+        ]
+        sys.stdout.write("\n".join(lines) + "\n")
+    return exit_code
 
 
 def _run_probe_url(args: argparse.Namespace) -> int:
@@ -289,6 +523,8 @@ def _run_command(args: argparse.Namespace) -> int:
                     ignore_file=args.ignore_file,
                     check_osv=True,
                     max_baseline_days=args.max_baseline_days,
+                    intel_dir=args.intel_dir,
+                    use_intel=not bool(args.no_intel),
                 )
             except ValueError as exc:
                 sys.stderr.write(f"Erro ao executar scan-dir: {sanitize_terminal_text(str(exc))}\n")
@@ -305,6 +541,8 @@ def _run_command(args: argparse.Namespace) -> int:
                     ignore_file=args.ignore_file,
                     check_osv=False,
                     max_baseline_days=args.max_baseline_days,
+                    intel_dir=args.intel_dir,
+                    use_intel=not bool(args.no_intel),
                 )
             except ValueError as exc:
                 sys.stderr.write(f"Erro ao executar scan-dir: {sanitize_terminal_text(str(exc))}\n")
@@ -327,6 +565,12 @@ def _run_command(args: argparse.Namespace) -> int:
 
     if args.command == "probe-url":
         return _run_probe_url(args)
+
+    if args.command == "sync-intel":
+        return _run_sync_intel(args)
+
+    if args.command == "intel-status":
+        return _run_intel_status(args)
 
     return 1
 

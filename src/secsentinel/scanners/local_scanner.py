@@ -10,6 +10,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from secsentinel.intel.enricher import enrich_findings_with_intel
+from secsentinel.intel.store import load_snapshot_safe
 from secsentinel.scanners.base import RawFinding
 from secsentinel.scanners.baseline import (
     DEFAULT_BASELINE_FILENAME,
@@ -488,6 +490,8 @@ def scan_directory(
     ignore_file: Path | None = None,
     check_osv: bool = False,
     max_baseline_days: int | None = None,
+    intel_dir: Path | None = None,
+    use_intel: bool = True,
 ) -> LocalScanResult:
     """
     Executa varredura offline (Secrets + SAST Python AST + Supply Chain/SCA) em um
@@ -545,6 +549,18 @@ def scan_directory(
 
     if exclude_patterns and files_scanned == 0:
         logger.warning("Nenhum arquivo restante após aplicar padrões --exclude.")
+
+    if use_intel:
+        snapshot = load_snapshot_safe(intel_dir)
+        if snapshot is not None:
+            if snapshot.is_stale():
+                logger.warning(
+                    "Snapshot de threat intelligence está desatualizado (updated_at=%s).",
+                    sanitize_terminal_text(
+                        snapshot.metadata.updated_at, max_len=64, single_line=True
+                    ),
+                )
+            findings = enrich_findings_with_intel(findings, snapshot)
 
     findings.sort(key=lambda f: _sanitize_cvss_score(f.cvss_score), reverse=True)
     assessment = calculate_risk_assessment(findings)
@@ -655,6 +671,7 @@ def format_scan_json(result: LocalScanResult) -> str:
                 ),
                 "in_cisa_kev": finding.in_cisa_kev is True,
                 "epss_score": _sanitize_epss_score(finding.epss_score),
+                "cve_ids": list(finding.cve_ids),
                 "title": finding.title,
                 "description": finding.description,
                 "remediation": finding.remediation,

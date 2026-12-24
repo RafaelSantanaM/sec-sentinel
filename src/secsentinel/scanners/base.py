@@ -23,3 +23,4 @@ class RawFinding:
     epss_score: float | None = None
     in_cisa_kev: bool = False
     cvss_vector: str | None = None
+    cve_ids: tuple[str, ...] = ()
