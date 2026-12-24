@@ -27,7 +27,12 @@ from secsentinel.scanners.supply_chain.engine import (
     SupplyChainScanner,
     is_requirements_path,
 )
-from secsentinel.services.risk_engine import RiskAssessment, calculate_risk_assessment
+from secsentinel.services.risk_engine import (
+    RiskAssessment,
+    _sanitize_cvss_score,
+    _sanitize_epss_score,
+    calculate_risk_assessment,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -541,7 +546,7 @@ def scan_directory(
     if exclude_patterns and files_scanned == 0:
         logger.warning("Nenhum arquivo restante após aplicar padrões --exclude.")
 
-    findings.sort(key=lambda f: f.cvss_score, reverse=True)
+    findings.sort(key=lambda f: _sanitize_cvss_score(f.cvss_score), reverse=True)
     assessment = calculate_risk_assessment(findings)
     return LocalScanResult(
         target=str(target_dir),
@@ -563,6 +568,8 @@ def _format_target_for_output(target: str) -> str:
 def format_scan_text(result: LocalScanResult) -> str:
     """Formata o resultado da varredura offline para leitura humana no terminal."""
     safe_target = sanitize_terminal_text(_format_target_for_output(result.target), single_line=True)
+    safe_risk_score = _sanitize_cvss_score(result.assessment.risk_score)
+    safe_max_epss = _sanitize_epss_score(result.assessment.max_epss_score)
     lines = [
         "=" * 78,
         "SecSentinel Local Security Scan",
@@ -570,10 +577,15 @@ def format_scan_text(result: LocalScanResult) -> str:
         f"Alvo               : {safe_target}",
         f"Arquivos analisados: {result.files_scanned}",
         f"Total de achados   : {result.assessment.total_findings}",
-        f"Risk Score         : {result.assessment.risk_score:.2f} / 10.00",
+        f"Risk Score         : {safe_risk_score:.2f} / 10.00",
         f"Veredito           : {result.assessment.verdict.value}",
-        "-" * 78,
+        f"Prioridade         : {result.assessment.priority_tier.value}",
     ]
+    if result.assessment.kev_findings_count > 0:
+        lines.append(f"CISA KEV detectados: {result.assessment.kev_findings_count}")
+    if safe_max_epss is not None:
+        lines.append(f"EPSS máximo        : {safe_max_epss:.2f}")
+    lines.append("-" * 78)
     if not result.findings:
         lines.append("Nenhum achado de segurança detectado.")
     else:
@@ -588,9 +600,17 @@ def format_scan_text(result: LocalScanResult) -> str:
             safe_title = sanitize_terminal_text(finding.title, single_line=True)
             safe_description = sanitize_terminal_text(finding.description)
             safe_remediation = sanitize_terminal_text(finding.remediation)
+            safe_cvss = _sanitize_cvss_score(finding.cvss_score)
+            safe_epss = _sanitize_epss_score(finding.epss_score)
+            threat_badges: list[str] = []
+            if finding.in_cisa_kev is True:
+                threat_badges.append("[CISA KEV]")
+            if safe_epss is not None:
+                threat_badges.append(f"[EPSS: {safe_epss:.2f}]")
+            badge_suffix = f" {' '.join(threat_badges)}" if threat_badges else ""
             lines.append(
-                f"[{finding.severity.value.upper()}] (CVSS {finding.cvss_score:.1f}) "
-                f"[{finding.category.value}] {safe_title}"
+                f"[{finding.severity.value.upper()}] (CVSS {safe_cvss:.1f}) "
+                f"[{finding.category.value}]{badge_suffix} {safe_title}"
             )
             lines.append(f"  Local     : {location}")
             taxonomy_parts: list[str] = []
@@ -613,9 +633,12 @@ def format_scan_json(result: LocalScanResult) -> str:
     payload = {
         "target": _format_target_for_output(result.target),
         "files_scanned": result.files_scanned,
-        "risk_score": result.assessment.risk_score,
+        "risk_score": _sanitize_cvss_score(result.assessment.risk_score),
         "verdict": result.assessment.verdict.value,
         "total_findings": result.assessment.total_findings,
+        "kev_findings_count": result.assessment.kev_findings_count,
+        "max_epss_score": _sanitize_epss_score(result.assessment.max_epss_score),
+        "priority_tier": result.assessment.priority_tier.value,
         "severity_breakdown": result.assessment.severity_breakdown,
         "category_breakdown": result.assessment.category_breakdown,
         "suppressed_count": result.suppressed_count,
@@ -624,7 +647,14 @@ def format_scan_json(result: LocalScanResult) -> str:
             {
                 "category": finding.category.value,
                 "severity": finding.severity.value,
-                "cvss_score": finding.cvss_score,
+                "cvss_score": _sanitize_cvss_score(finding.cvss_score),
+                "cvss_vector": (
+                    sanitize_terminal_text(finding.cvss_vector, max_len=512, single_line=True)
+                    if isinstance(finding.cvss_vector, str)
+                    else None
+                ),
+                "in_cisa_kev": finding.in_cisa_kev is True,
+                "epss_score": _sanitize_epss_score(finding.epss_score),
                 "title": finding.title,
                 "description": finding.description,
                 "remediation": finding.remediation,
@@ -636,4 +666,4 @@ def format_scan_json(result: LocalScanResult) -> str:
             for finding in result.findings
         ],
     }
-    return json.dumps(payload, indent=2, ensure_ascii=False)
+    return json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)

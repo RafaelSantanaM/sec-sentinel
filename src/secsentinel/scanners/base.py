@@ -20,3 +20,6 @@ class RawFinding:
     line_number: int | None = None
     cwe_id: str | None = None
     owasp_category: str | None = None
+    epss_score: float | None = None
+    in_cisa_kev: bool = False
+    cvss_vector: str | None = None
