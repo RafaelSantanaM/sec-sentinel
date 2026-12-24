@@ -1,8 +1,11 @@
 import logging
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from secsentinel.intel.enricher import enrich_findings_with_intel
+from secsentinel.intel.store import load_snapshot_safe
 from secsentinel.models.scan import Scan, ScanType
 from secsentinel.models.user import User, UserRole
 from secsentinel.repositories.scan_repo import ScanRepository
@@ -74,9 +77,11 @@ class ScanService:
         self,
         scan_repo: ScanRepository,
         task_dispatcher: Callable[[str, str, str, str | None], Any] = default_task_dispatcher,
+        intel_dir: Path | None = None,
     ) -> None:
         self._scan_repo = scan_repo
         self._task_dispatcher = task_dispatcher
+        self._intel_dir = intel_dir
 
     async def create_and_enqueue_scan(
         self,
@@ -143,6 +148,10 @@ class ScanService:
                 prober = dast_prober or APIProber()
                 dast_findings = await prober.probe_endpoint(scan.target)
                 all_findings.extend(dast_findings)
+
+            snapshot = load_snapshot_safe(self._intel_dir)
+            if snapshot is not None:
+                all_findings = enrich_findings_with_intel(all_findings, snapshot)
 
             assessment = calculate_risk_assessment(all_findings)
             return await self._scan_repo.complete_scan_with_findings(
