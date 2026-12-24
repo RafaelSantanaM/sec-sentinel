@@ -215,6 +215,7 @@ class _CompromisedAdvisory:
     advisory_ref: str
     summary: str
     ranges: tuple[_VersionRange, ...]
+    in_cisa_kev: bool = False
 
 
 _COMPROMISED_ADVISORIES: tuple[_CompromisedAdvisory, ...] = (
@@ -225,6 +226,7 @@ _COMPROMISED_ADVISORIES: tuple[_CompromisedAdvisory, ...] = (
         advisory_ref="CVE-2025-55182",
         summary="React2Shell (RCE crítico em React Server Components, 19.0.0–19.2.0).",
         ranges=(_VersionRange(min_ver=(19, 0, 0, 0), max_ver=(19, 2, 0, 0)),),
+        in_cisa_kev=True,
     ),
     _CompromisedAdvisory(
         ecosystem="npm",
@@ -233,6 +235,7 @@ _COMPROMISED_ADVISORIES: tuple[_CompromisedAdvisory, ...] = (
         advisory_ref="CVE-2025-55182",
         summary="React2Shell (RCE crítico em React Server Components, 19.0.0–19.2.0).",
         ranges=(_VersionRange(min_ver=(19, 0, 0, 0), max_ver=(19, 2, 0, 0)),),
+        in_cisa_kev=True,
     ),
     _CompromisedAdvisory(
         ecosystem="npm",
@@ -241,6 +244,7 @@ _COMPROMISED_ADVISORIES: tuple[_CompromisedAdvisory, ...] = (
         advisory_ref="CVE-2025-55182",
         summary="React2Shell (RCE crítico em React Server Components, 19.0.0–19.2.0).",
         ranges=(_VersionRange(min_ver=(19, 0, 0, 0), max_ver=(19, 2, 0, 0)),),
+        in_cisa_kev=True,
     ),
     _CompromisedAdvisory(
         ecosystem="npm",
@@ -257,6 +261,7 @@ _COMPROMISED_ADVISORIES: tuple[_CompromisedAdvisory, ...] = (
             _VersionRange(min_ver=(15, 5, 0, 0), max_ver=(15, 5, 6, 0)),
             _VersionRange(min_ver=(16, 0, 0, 0), max_ver=(16, 0, 6, 0)),
         ),
+        in_cisa_kev=True,
     ),
     _CompromisedAdvisory(
         ecosystem="npm",
@@ -289,6 +294,7 @@ _COMPROMISED_ADVISORIES: tuple[_CompromisedAdvisory, ...] = (
         advisory_ref="CVE-2026-9202",
         summary="Versão crítica vulnerável do Langflow (< 1.4.0).",
         ranges=(_VersionRange(max_ver=(1, 4, 0, 0), max_inclusive=False),),
+        in_cisa_kev=True,
     ),
 )
 
@@ -583,11 +589,263 @@ def _strip_pip_hashes(spec_text: str) -> str:
     return re.sub(r"\s+--hash=[A-Za-z0-9:_-]+", "", spec_text).strip()
 
 
-def _find_literal_line(lines: list[str], needle: str) -> int | None:
-    for idx, line in enumerate(lines, start=1):
-        if needle in line:
-            return idx
-    return None
+def _strip_outer_parens(raw_spec: str) -> tuple[str, bool]:
+    """
+    Remove exatamente um par de parênteses externo (PEP 508 legacy: `pkg (<1.4.0)`).
+    Retorna `(spec_limpo, False)` se houver parênteses desbalanceados, aninhados ou sobras.
+    """
+    stripped = raw_spec.strip()
+    if stripped.startswith("(") and stripped.endswith(")"):
+        depth = 0
+        wraps_all = True
+        last_idx = len(stripped) - 1
+        for idx, ch in enumerate(stripped):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    return stripped, False
+                if depth == 0 and idx != last_idx:
+                    wraps_all = False
+                    break
+        if wraps_all and depth == 0:
+            inner = stripped[1:-1].strip()
+            if "(" in inner or ")" in inner:
+                return stripped, False
+            return inner, True
+        return stripped, False
+    if "(" in stripped or ")" in stripped:
+        return stripped, False
+    return stripped, True
+
+
+def _has_invalid_py_spec_clause(spec_norm: str) -> bool:
+    """Retorna True se alguma cláusula separada por vírgula não for parsed como intervalo."""
+    for part in spec_norm.split(","):
+        clause_text = part.strip()
+        if not clause_text:
+            return True
+        clause = _SPEC_CLAUSE_RE.fullmatch(clause_text)
+        if clause is None:
+            return True
+        if _clause_to_interval(clause.group(1) or "", clause.group(2)) is None:
+            return True
+    return False
+
+
+def _split_physical_lines(content: str) -> list[str]:
+    """Divide exclusivamente em CRLF/CR/LF, evitando splits em \\u2028/\\x85/\\f (RT-O5-09)."""
+    return content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
+def _build_toml_line_index(content: str) -> tuple[dict[str, int], dict[str, int]]:
+    """
+    Constrói índice linear O(N) de primeira ocorrência para `pyproject.toml` (RT-14e/RT-O5-09):
+    - `quoted_index`: conteúdo de literais entre aspas simples ou duplas.
+    - `key_index`: nomes de chaves TOML antes de `=` (incluindo chaves pontilhadas).
+    Ignora conteúdo dentro de strings multiline (`\"\"\"` / `'''`).
+    """
+    quoted_index: dict[str, int] = {}
+    key_index: dict[str, int] = {}
+    multiline_delim: str | None = None
+
+    for lineno, line in enumerate(_split_physical_lines(content), start=1):
+        length = len(line)
+        i = 0
+
+        if multiline_delim is not None:
+            while i < length:
+                close_pos = line.find(multiline_delim, i)
+                if close_pos == -1:
+                    i = length
+                    break
+                if multiline_delim == '"""':
+                    bs = 0
+                    p = close_pos - 1
+                    while p >= 0 and line[p] == "\\":
+                        bs += 1
+                        p -= 1
+                    if bs % 2 == 1:
+                        i = close_pos + 1
+                        continue
+                i = close_pos + 3
+                multiline_delim = None
+                break
+            if multiline_delim is not None or i >= length:
+                continue
+
+        # Extrai chaves no início da linha antes de '=' (fora de comentários/tabelas).
+        stripped = line.lstrip(" \t")
+        if i == 0 and stripped and not stripped.startswith(("#", "[")):
+            eq_pos = -1
+            in_q: str | None = None
+            k = 0
+            while k < len(stripped):
+                ch = stripped[k]
+                if in_q is not None:
+                    if in_q == '"' and ch == "\\" and k + 1 < len(stripped):
+                        k += 2
+                        continue
+                    if ch == in_q:
+                        in_q = None
+                else:
+                    if ch in ('"', "'"):
+                        in_q = ch
+                    elif ch == "#":
+                        break
+                    elif ch == "=":
+                        eq_pos = k
+                        break
+                k += 1
+            if eq_pos > 0:
+                lhs = stripped[:eq_pos].strip()
+                for part in lhs.split("."):
+                    seg = part.strip()
+                    if len(seg) >= 2 and seg[0] == seg[-1] and seg[0] in ('"', "'"):
+                        seg = seg[1:-1]
+                    if seg:
+                        key_index.setdefault(seg, lineno)
+
+        # Varredura linear única de strings entre aspas na linha (sem regex backtracking).
+        while i < length:
+            ch = line[i]
+            if ch == "#":
+                break
+            if ch not in ('"', "'"):
+                i += 1
+                continue
+            triple = line[i : i + 3]
+            if triple in ('"""', "'''"):
+                j = i + 3
+                closed = False
+                while j < length:
+                    close_pos = line.find(triple, j)
+                    if close_pos == -1:
+                        break
+                    if triple == '"""':
+                        bs = 0
+                        p = close_pos - 1
+                        while p >= 0 and line[p] == "\\":
+                            bs += 1
+                            p -= 1
+                        if bs % 2 == 1:
+                            j = close_pos + 1
+                            continue
+                    i = close_pos + 3
+                    closed = True
+                    break
+                if not closed:
+                    multiline_delim = triple
+                    break
+                continue
+
+            quote_char = ch
+            start = i + 1
+            j = start
+            while j < length:
+                cur = line[j]
+                if quote_char == '"' and cur == "\\" and j + 1 < length:
+                    j += 2
+                    continue
+                if cur == quote_char:
+                    quoted_index.setdefault(line[start:j], lineno)
+                    i = j + 1
+                    break
+                j += 1
+            else:
+                break
+
+    return quoted_index, key_index
+
+
+_INDEXED_JSON_SECTIONS: frozenset[str] = frozenset((*_NPM_DEP_SECTIONS, "scripts"))
+
+
+def _build_json_section_key_line_index(content: str) -> dict[tuple[str, str], int]:
+    """
+    Constrói índice linear O(N) `(secao, '"chave"') -> primeira linha` em `package.json`
+    (RT-14e / RT-O5-09): só indexa chaves de profundidade 2 dentro de seções de dependências
+    ou `scripts`, evitando colisões entre seções e subobjetos aninhados.
+    """
+    section_index: dict[tuple[str, str], int] = {}
+    depth = 0
+    in_string = False
+    current_section: str | None = None
+    pending_section: str | None = None
+
+    for lineno, line in enumerate(_split_physical_lines(content), start=1):
+        length = len(line)
+        i = 0
+        while i < length:
+            ch = line[i]
+            if in_string:
+                if ch == "\\" and i + 1 < length:
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_string = False
+                i += 1
+                continue
+
+            if ch == "{":
+                depth += 1
+                if depth == 2:
+                    current_section = pending_section
+                    pending_section = None
+                i += 1
+                continue
+            if ch == "}":
+                if depth == 2:
+                    current_section = None
+                if depth > 0:
+                    depth -= 1
+                if depth < 1:
+                    pending_section = None
+                i += 1
+                continue
+            if ch != '"':
+                i += 1
+                continue
+
+            quote_pos = i
+            j = quote_pos + 1
+            closed = False
+            while j < length:
+                cur = line[j]
+                if cur == "\\" and j + 1 < length:
+                    j += 2
+                    continue
+                if cur == '"':
+                    closed = True
+                    break
+                j += 1
+            if not closed:
+                in_string = True
+                break
+
+            token = line[quote_pos : j + 1]
+            tail = j + 1
+            while tail < length and line[tail] in (" ", "\t"):
+                tail += 1
+            is_key = tail < length and line[tail] == ":"
+            if is_key:
+                if depth == 1:
+                    sec_name = token[1:-1]
+                    pending_section = sec_name if sec_name in _INDEXED_JSON_SECTIONS else None
+                elif depth == 2 and current_section is not None:
+                    section_index.setdefault((current_section, token), lineno)
+            i = j + 1
+
+    return section_index
+
+
+def _build_json_key_line_index(content: str) -> dict[str, int]:
+    """Compatibilidade: projeta o índice `(secao, '"chave"')` para `'"chave"' -> linha`."""
+    flat: dict[str, int] = {}
+    for (_section, token), lineno in _build_json_section_key_line_index(content).items():
+        flat.setdefault(token, lineno)
+    return flat
 
 
 def _normalize_shell_obfuscation(cmd: str) -> str:
@@ -723,12 +981,15 @@ def _clause_to_interval(op: str, raw_ver: str) -> _VersionInterval | None:
 
 
 def _spec_to_intervals(raw_spec: str) -> list[_VersionInterval]:
-    spec = raw_spec.strip()
+    spec, parens_ok = _strip_outer_parens(raw_spec)
+    if not parens_ok:
+        return [_VersionInterval()]
     if not spec or spec.lower() in ("*", "x") or spec.lower() in _MUTABLE_NPM_TAGS:
         return [_VersionInterval()]
 
     branches = [b.strip() for b in spec.split("||") if b.strip()]
     intervals: list[_VersionInterval] = []
+    had_empty_intersection = False
     for branch in branches:
         if " - " in branch:
             left_raw, right_raw = branch.split(" - ", 1)
@@ -738,6 +999,8 @@ def _spec_to_intervals(raw_spec: str) -> list[_VersionInterval]:
                 merged = _intersect_intervals(left_iv, right_iv)
                 if not _interval_is_empty(merged):
                     intervals.append(merged)
+                else:
+                    had_empty_intersection = True
             continue
 
         parts = [p.strip() for p in re.split(r"[,\s]+", branch) if p.strip()]
@@ -769,9 +1032,14 @@ def _spec_to_intervals(raw_spec: str) -> list[_VersionInterval]:
             matched_any = True
             combined = _intersect_intervals(combined, iv)
 
-        if matched_any and not _interval_is_empty(combined):
-            intervals.append(combined)
+        if matched_any:
+            if not _interval_is_empty(combined):
+                intervals.append(combined)
+            else:
+                had_empty_intersection = True
 
+    if not intervals and not had_empty_intersection:
+        return [_VersionInterval()]
     return intervals
 
 
@@ -824,6 +1092,7 @@ def _check_compromised_package(
         line_number=line_number,
         cwe_id="CWE-1357",
         owasp_category="A03:2025",
+        in_cisa_kev=advisory.in_cisa_kev,
     )
 
 
@@ -1388,14 +1657,22 @@ class SupplyChainScanner:
                 continue
             norm_name = _normalize_pep503(match.group(1))
             spec = match.group(2).strip()
+            spec_norm, parens_ok = _strip_outer_parens(spec)
 
-            if not spec or "*" in spec or _PY_HAS_OPERATOR_RE.search(spec) is None:
+            is_invalid_spec = (
+                not parens_ok
+                or not spec_norm
+                or "*" in spec_norm
+                or _PY_HAS_OPERATOR_RE.search(spec_norm) is None
+                or _has_invalid_py_spec_clause(spec_norm)
+            )
+            if is_invalid_spec:
                 findings.append(
                     _make_dep_finding(
                         file_path,
                         line_no,
                         norm_name,
-                        "ausência de especificador de versão ou uso de curinga '*'.",
+                        "ausência de especificador de versão, sintaxe inválida ou curinga '*'.",
                     )
                 )
 
@@ -1417,7 +1694,10 @@ class SupplyChainScanner:
             if match is None:
                 continue
             norm_name = _normalize_pep503(match.group(1))
-            pin_match = _PY_EXACT_PIN_RE.fullmatch(match.group(2).strip())
+            spec_norm, parens_ok = _strip_outer_parens(match.group(2))
+            if not parens_ok:
+                continue
+            pin_match = _PY_EXACT_PIN_RE.fullmatch(spec_norm)
             if pin_match is None:
                 continue
             pins.append(
@@ -1477,8 +1757,8 @@ class SupplyChainScanner:
                 if isinstance(group_items, list):
                     raw_deps.extend(item for item in group_items if isinstance(item, str))
 
-        lines = content.splitlines()
-        return [(_find_literal_line(lines, dep), dep) for dep in raw_deps]
+        quoted_index, _key_index = _build_toml_line_index(content)
+        return [(quoted_index.get(dep), dep) for dep in raw_deps]
 
     def _iter_poetry_deps(
         self, data: dict[str, object], content: str
@@ -1509,8 +1789,11 @@ class SupplyChainScanner:
                         if isinstance(k, str) and k.lower() != "python"
                     )
 
-        lines = content.splitlines()
-        return [(_find_literal_line(lines, name), name, spec) for name, spec in collected]
+        quoted_index, key_index = _build_toml_line_index(content)
+        return [
+            (key_index.get(name) or quoted_index.get(name), name, spec)
+            for name, spec in collected
+        ]
 
     def _scan_pyproject_toml(self, content: str, file_path: str) -> list[RawFinding]:
         data = self._load_toml(content, file_path)
@@ -1553,14 +1836,22 @@ class SupplyChainScanner:
                 continue
             norm_name = _normalize_pep503(match.group(1))
             spec = match.group(2).strip()
+            spec_norm, parens_ok = _strip_outer_parens(spec)
 
-            if not spec or "*" in spec or _PY_HAS_OPERATOR_RE.search(spec) is None:
+            is_invalid_spec = (
+                not parens_ok
+                or not spec_norm
+                or "*" in spec_norm
+                or _PY_HAS_OPERATOR_RE.search(spec_norm) is None
+                or _has_invalid_py_spec_clause(spec_norm)
+            )
+            if is_invalid_spec:
                 findings.append(
                     _make_dep_finding(
                         file_path,
                         line_no,
                         norm_name,
-                        "especificação sem restrição de versão ou com curinga '*'.",
+                        "especificação sem restrição de versão, sintaxe inválida ou curinga '*'.",
                     )
                 )
 
@@ -1650,7 +1941,10 @@ class SupplyChainScanner:
             if match is None:
                 continue
             norm_name = _normalize_pep503(match.group(1))
-            pin_match = _PY_EXACT_PIN_RE.fullmatch(match.group(2).strip())
+            spec_norm, parens_ok = _strip_outer_parens(match.group(2))
+            if not parens_ok:
+                continue
+            pin_match = _PY_EXACT_PIN_RE.fullmatch(spec_norm)
             if pin_match is None:
                 continue
             pins.append(
@@ -1693,7 +1987,7 @@ class SupplyChainScanner:
         if not isinstance(data, dict):
             return []
 
-        lines = content.splitlines()
+        json_key_index = _build_json_section_key_line_index(content)
         findings: list[RawFinding] = []
 
         for section_name in _NPM_DEP_SECTIONS:
@@ -1705,7 +1999,7 @@ class SupplyChainScanner:
                     continue
                 target_pkg, target_ver = _unwrap_npm_alias(raw_pkg, raw_ver)
                 ver_lower = target_ver.lower()
-                line_no = _find_literal_line(lines, f'"{raw_pkg}"')
+                line_no = json_key_index.get((section_name, f'"{raw_pkg}"'))
 
                 if not ver_lower.startswith(_SAFE_NPM_PROTOCOLS):
                     is_bad_dep = (
@@ -1764,7 +2058,7 @@ class SupplyChainScanner:
                     continue
                 safe_hook = redact_and_sanitize(hook)
                 safe_indicator = redact_and_sanitize(indicator)
-                line_no = _find_literal_line(lines, f'"{hook}"')
+                line_no = json_key_index.get(("scripts", f'"{hook}"'))
                 findings.append(
                     RawFinding(
                         category=ScannerCategory.SUPPLY_CHAIN,
@@ -1793,7 +2087,7 @@ class SupplyChainScanner:
         if not isinstance(data, dict):
             return []
 
-        lines = content.splitlines()
+        json_key_index = _build_json_section_key_line_index(content)
         pins: list[PinnedPackage] = []
         for section_name in _NPM_DEP_SECTIONS:
             section = data.get(section_name)
@@ -1812,7 +2106,7 @@ class SupplyChainScanner:
                         name=target_pkg,
                         version=match.group(1),
                         file_path=file_path,
-                        line_number=_find_literal_line(lines, f'"{raw_pkg}"'),
+                        line_number=json_key_index.get((section_name, f'"{raw_pkg}"')),
                     )
                 )
         return pins
