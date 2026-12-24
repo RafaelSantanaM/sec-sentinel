@@ -697,16 +697,26 @@ def _build_toml_line_index(content: str) -> tuple[dict[str, int], dict[str, int]
             if multiline_delim is not None or i >= length:
                 continue
 
+        has_backslash = "\\" in line
+
         # Extrai chaves no início da linha antes de '=' (fora de comentários/tabelas).
         stripped = line.lstrip(" \t")
-        if i == 0 and stripped and not stripped.startswith(("#", "[")):
+        if i == 0 and stripped and not stripped.startswith(("#", "[")) and "=" in stripped:
             eq_pos = -1
             in_q: str | None = None
             k = 0
-            while k < len(stripped):
+            stripped_len = len(stripped)
+            while k < stripped_len:
                 ch = stripped[k]
                 if in_q is not None:
-                    if in_q == '"' and ch == "\\" and k + 1 < len(stripped):
+                    if in_q == "'" or not has_backslash:
+                        close_q = stripped.find(in_q, k)
+                        if close_q == -1:
+                            break
+                        in_q = None
+                        k = close_q + 1
+                        continue
+                    if ch == "\\" and k + 1 < stripped_len:
                         k += 2
                         continue
                     if ch == in_q:
@@ -731,12 +741,17 @@ def _build_toml_line_index(content: str) -> tuple[dict[str, int], dict[str, int]
 
         # Varredura linear única de strings entre aspas na linha (sem regex backtracking).
         while i < length:
-            ch = line[i]
-            if ch == "#":
+            next_dq = line.find('"', i)
+            next_sq = line.find("'", i)
+            next_hash = line.find("#", i)
+            candidates = [pos for pos in (next_dq, next_sq, next_hash) if pos != -1]
+            if not candidates:
                 break
-            if ch not in ('"', "'"):
-                i += 1
-                continue
+            next_pos = min(candidates)
+            if next_pos == next_hash:
+                break
+            i = next_pos
+            ch = line[i]
             triple = line[i : i + 3]
             if triple in ('"""', "'''"):
                 j = i + 3
@@ -745,7 +760,7 @@ def _build_toml_line_index(content: str) -> tuple[dict[str, int], dict[str, int]
                     close_pos = line.find(triple, j)
                     if close_pos == -1:
                         break
-                    if triple == '"""':
+                    if triple == '"""' and has_backslash:
                         bs = 0
                         p = close_pos - 1
                         while p >= 0 and line[p] == "\\":
@@ -764,10 +779,17 @@ def _build_toml_line_index(content: str) -> tuple[dict[str, int], dict[str, int]
 
             quote_char = ch
             start = i + 1
+            if quote_char == "'" or not has_backslash:
+                close_q = line.find(quote_char, start)
+                if close_q == -1:
+                    break
+                quoted_index.setdefault(line[start:close_q], lineno)
+                i = close_q + 1
+                continue
             j = start
             while j < length:
                 cur = line[j]
-                if quote_char == '"' and cur == "\\" and j + 1 < length:
+                if cur == "\\" and j + 1 < length:
                     j += 2
                     continue
                 if cur == quote_char:
