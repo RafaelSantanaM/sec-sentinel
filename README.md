@@ -6,7 +6,7 @@
 [![SQLAlchemy 2.0](https://img.shields.io/badge/SQLAlchemy-2.0%20Async-D71F00)](https://www.sqlalchemy.org/)
 [![Docker & K8s Ready](https://img.shields.io/badge/Cloud%20Native-Docker%20%2B%20Kubernetes-2496ED?logo=kubernetes&logoColor=white)](k8s/)
 
-**SecSentinel** é uma plataforma assíncrona de automação de segurança (**AppSec / DevSecOps**) projetada para auditar Pull Requests, APIs REST e cadeias de suprimentos. Combina quatro motores independentes de análise (**Secret Scanning por Entropia de Shannon**, **SAST via Python AST**, **Mini-DAST API Prober** e **Supply Chain / SCA**) com um motor de cálculo de risco baseado no **Princípio do Elo Mais Fraco (CVSS v3.1)** para atuar como **Quality Gate automatizado (`PASS` / `WARN` / `BLOCK`)** em esteiras de CI/CD.
+**SecSentinel** é uma plataforma assíncrona Open Source (`v0.2.0`, licença MIT) de automação de segurança (**AppSec / DevSecOps**) projetada para auditar Pull Requests, APIs REST e cadeias de suprimentos. Combina quatro motores independentes de análise (**Secret Scanning por Entropia de Shannon**, **SAST via Python AST**, **Mini-DAST API Prober** e **Supply Chain / SCA**) com o **RiskEngine v2 (CVSS v3.1 / v4.0 + EPSS + CISA KEV)** baseado no **Princípio do Elo Mais Fraco** para atuar como **Quality Gate automatizado (`PASS` / `WARN` / `BLOCK`)** em esteiras de CI/CD.
 
 ---
 
@@ -33,7 +33,8 @@ Ao final do `make up`, o terminal exibirá automaticamente:
 | `make up` | Constrói a imagem multi-stage non-root, sobe os containers, aguarda healthchecks, roda migrações e executa o Seed |
 | `make seed` | Reexecuta o Seed idempotente e imprime novamente o painel com a URL do Swagger e um Token JWT válido |
 | `make test` | Executa a suíte de testes automatizados com relatório de cobertura no terminal (`>= 85%`) |
-| `make ci` | Roda localmente toda a esteira DevSecOps (`ruff check`, `Bandit`, `mypy src` e `pytest --cov`) |
+| `make self-scan` | Executa dogfooding offline do SecSentinel sobre o próprio diretório `src/` (`--fail-on warn`) |
+| `make ci` | Roda localmente toda a esteira DevSecOps (`ruff check`, `Bandit`, `mypy src`, `pytest --cov` e `self-scan`) |
 | `make down` | Para e remove todos os containers e redes de forma limpa |
 
 ---
@@ -53,11 +54,13 @@ flowchart LR
         Worker --> Secrets["Scanner 1: Secret & Shannon Entropy"]
         Worker --> SAST["Scanner 2: Python AST SAST"]
         Worker --> DAST["Scanner 3: Mini-DAST API Prober"]
+        CLI["CLI Offline (scan-dir / probe-url)"] --> SCA["Scanner 4: Supply Chain / SCA"]
     end
 
-    Secrets --> Risk["Risk Scoring Engine (CVSS + Gate Verdict)"]
+    Secrets --> Risk["RiskEngine v2 (CVSS v3.1/v4.0 + EPSS + KEV)"]
     SAST --> Risk
     DAST --> Risk
+    SCA --> Risk
     Risk -->|"4. Salva Findings & Score"| DB
     Client -->|"GET /api/v1/scans/{id}/report (BOLA Check)"| API
 ```
@@ -103,9 +106,11 @@ flowchart LR
   - **Lifecycle Hooks npm (`SCA-NPM-001`, `CWE-506`):** identifica `preinstall`/`install`/`postinstall`/`prepare` com indicadores de download ou execução remota/shell.
 - **Enriquecimento Online Opt-In (`osv_client.py`):** consulta `https://api.osv.dev/v1/querybatch` apenas com `--check-osv` (`follow_redirects=False`, `trust_env=False`, `Accept-Encoding: identity`, bloqueio de compressão e teto bruto de `512 KiB`, mapeado como `SCA-OSV-001`).
 
-### 5. Motor de Cálculo de Risco e CI/CD Gate (`services/risk_engine.py`)
-- Aplica o **Princípio do Elo Mais Fraco (*Worst-Case Base + Cumulative Penalty*)**: parte do maior CVSS detectado e soma penalidades cumulativas ponderadas por severidade (teto `10.0`), evitando que falhas informativas diluam falhas críticas.
-- Emite o veredito de esteira (`SecurityVerdict`): **`PASS`**, **`WARN`** ou **`BLOCK`**.
+### 5. RiskEngine v2 & Calculadora CVSS (`services/risk_engine.py`, `services/cvss.py`)
+- Calculadora pura em stdlib para **CVSS v3.0/v3.1** e **CVSS v4.0** (Base Score com grupos EQ1–EQ4, rejeição de duplicatas/entradas malformadas e tolerância a métricas opcionais Threat/Env/Supplemental).
+- Aplica o **Princípio do Elo Mais Fraco (*Worst-Case Base + Cumulative Penalty*)** enriquecido com sinais threat-aware (**CISA KEV** e **EPSS**), mantendo 100% de compatibilidade retroativa quando não há dados de exploração.
+- Emite veredito de esteira (`SecurityVerdict`: **`PASS`**, **`WARN`** ou **`BLOCK`**) e faixa de priorização (`PriorityTier`: **`immediate_kev`**, **`fix_first`**, **`fix_next`**, **`monitor`**, **`schedule`**).
+- **Advisories CISA KEV confirmados** (`react-server-dom-*` / `CVE-2025-55182`, `next` / `CVE-2025-66478`, `langflow` / `CVE-2026-9202`) escalam automaticamente para `BLOCK`, `risk_score >= 9.0` e `immediate_kev`.
 
 ---
 
@@ -155,6 +160,19 @@ Embora a avaliação local seja feita com **Zero Friction via Docker Compose** (
 - [`k8s/deployment.yaml`](k8s/deployment.yaml): Deployments da API e do Celery Worker com **Pod Security Standards (Restricted)**: `runAsNonRoot: true`, `runAsUser: 10001`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, perfil `seccomp: RuntimeDefault`, `livenessProbe` (`/health`) e `readinessProbe` (`/healthz`).
 - [`k8s/service.yaml`](k8s/service.yaml): Exposição interna via `ClusterIP` desacoplada dos Pods.
 - [`k8s/hpa.yaml`](k8s/hpa.yaml): `HorizontalPodAutoscaler` (`autoscaling/v2`) escalando de 2 a 10 réplicas por CPU (70%) e Memória (80%) com janela de estabilização anti-flapping (`300s`).
+- [`k8s/networkpolicy.yaml`](k8s/networkpolicy.yaml): Políticas **Zero-Trust** (`default-deny` para Ingress/Egress, `api` restrita a Ingress TCP `8000` e Egress DNS/PostgreSQL/Redis, e `worker` sem Ingress com Egress HTTP/HTTPS restrito a IPs públicos — bloqueando RFC1918, loopback, link-local/metadata e CGNAT).
+
+---
+
+## 📚 Documentação, ADRs e Open Source
+
+- **Decisões Arquiteturais (ADRs):**
+  - [`0001-secrets-2026-and-local-cli.md`](docs/adr/0001-secrets-2026-and-local-cli.md)
+  - [`0002-sast-2026-and-finding-taxonomy.md`](docs/adr/0002-sast-2026-and-finding-taxonomy.md)
+  - [`0003-dast-asvs5-dns-pinning-and-baseline.md`](docs/adr/0003-dast-asvs5-dns-pinning-and-baseline.md)
+  - [`0004-supply-chain-sca-and-fail-closed-env.md`](docs/adr/0004-supply-chain-sca-and-fail-closed-env.md)
+  - [`0005-risk-engine-v2-k8s-netpol-and-oss-release.md`](docs/adr/0005-risk-engine-v2-k8s-netpol-and-oss-release.md)
+- **Comunidade & Governança:** [`LICENSE`](LICENSE) (MIT), [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md) e [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 
