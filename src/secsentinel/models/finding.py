@@ -17,6 +17,7 @@ class ScannerCategory(StrEnum):
     SECRETS = "secrets"
     SAST = "sast"
     DAST = "dast"
+    SUPPLY_CHAIN = "supply_chain"
 
 
 class SeverityLevel(StrEnum):
