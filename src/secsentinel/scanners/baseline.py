@@ -15,6 +15,22 @@ logger = logging.getLogger(__name__)
 DEFAULT_BASELINE_FILENAME = ".secsentinel-ignore.json"
 MAX_BASELINE_SIZE_BYTES = 256 * 1024
 LONG_LIVED_THRESHOLD_DAYS = 365
+MAX_TTL_POLICY_DAYS = 3650
+
+
+def validate_days_bound(
+    value: int,
+    name: str,
+    *,
+    min_days: int = 1,
+    max_days: int = MAX_TTL_POLICY_DAYS,
+) -> int:
+    """Valida que um limite em dias seja int (não bool) dentro de `[min_days, max_days]`."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} deve ser um número inteiro.")
+    if not (min_days <= value <= max_days):
+        raise ValueError(f"{name} deve estar entre {min_days} e {max_days} dias.")
+    return value
 
 RULE_ID_RE = re.compile(r"^[A-Z]{1,32}-[A-Z0-9-]{1,64}$")
 TITLE_RULE_ID_RE = re.compile(r"^\[([A-Z]{1,32}-[A-Z0-9-]{1,64})\]")
@@ -147,7 +163,13 @@ def _read_baseline_bytes(path: Path, *, contained_in: Path | None = None) -> byt
     return raw_bytes
 
 
-def _parse_entry(raw_item: object, index: int, ref_today: date) -> BaselineEntry | None:
+def _parse_entry(
+    raw_item: object,
+    index: int,
+    ref_today: date,
+    *,
+    max_ttl_days: int | None = None,
+) -> BaselineEntry | None:
     if not isinstance(raw_item, dict):
         logger.warning("Entrada de baseline #%d ignorada: objeto JSON inválido.", index)
         return None
@@ -219,6 +241,17 @@ def _parse_entry(raw_item: object, index: int, ref_today: date) -> BaselineEntry
         )
         return None
 
+    if max_ttl_days is not None and expires_at > ref_today + timedelta(days=max_ttl_days):
+        logger.warning(
+            "Entrada de baseline #%d rejeitada por exceder max_ttl_days=%d "
+            "(rule_id=%s, expires_at=%s).",
+            index,
+            max_ttl_days,
+            sanitize_terminal_text(rule_id, single_line=True),
+            expires_at.isoformat(),
+        )
+        return None
+
     if expires_at > ref_today + timedelta(days=LONG_LIVED_THRESHOLD_DAYS):
         logger.warning(
             "Entrada de baseline #%d possui validade superior a %d dias "
@@ -255,12 +288,17 @@ def load_baseline(
     *,
     today: date | None = None,
     contained_in: Path | None = None,
+    max_ttl_days: int | None = None,
 ) -> list[BaselineEntry]:
     """
     Carrega e valida de forma *fail-closed* um arquivo `.secsentinel-ignore.json`.
     Qualquer arquivo ilegível, symlink, excedente ao limite de 256 KB, JSON inválido,
-    recursão excessiva, entrada malformada ou expirada é registrada em log e ignorada.
+    recursão excessiva, entrada malformada, expirada ou acima de `max_ttl_days` é
+    registrada em log e ignorada.
     """
+    if max_ttl_days is not None:
+        validate_days_bound(max_ttl_days, "max_ttl_days")
+
     raw_bytes = _read_baseline_bytes(path, contained_in=contained_in)
     if raw_bytes is None:
         logger.warning(
@@ -289,7 +327,7 @@ def load_baseline(
     ref_today = today if today is not None else _utc_today()
     entries: list[BaselineEntry] = []
     for idx, raw_item in enumerate(data["entries"]):
-        entry = _parse_entry(raw_item, idx, ref_today)
+        entry = _parse_entry(raw_item, idx, ref_today, max_ttl_days=max_ttl_days)
         if entry is not None:
             entries.append(entry)
     return entries
@@ -314,6 +352,11 @@ def apply_baseline_with_stats(
     if not entries:
         return list(findings), 0
 
+    # RT-14: indexa por (rule_id, file_path) para busca O(F + E) em vez de O(F * E).
+    entries_index: dict[tuple[str, str], list[BaselineEntry]] = {}
+    for entry in entries:
+        entries_index.setdefault((entry.rule_id, entry.file_path), []).append(entry)
+
     remaining: list[RawFinding] = []
     suppressed_count = 0
     for finding in findings:
@@ -322,13 +365,10 @@ def apply_baseline_with_stats(
 
         matched_entry: BaselineEntry | None = None
         if rule_id is not None and finding_path is not None:
-            for entry in entries:
-                if entry.rule_id != rule_id or entry.file_path != finding_path:
-                    continue
-                if entry.line_number != finding.line_number:
-                    continue
-                matched_entry = entry
-                break
+            for entry in entries_index.get((rule_id, finding_path), ()):
+                if entry.line_number == finding.line_number:
+                    matched_entry = entry
+                    break
 
         if matched_entry is not None:
             suppressed_count += 1
