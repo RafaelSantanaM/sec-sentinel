@@ -9,6 +9,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from secsentinel.scanners.base import RawFinding
+from secsentinel.scanners.baseline import (
+    DEFAULT_BASELINE_FILENAME,
+    apply_baseline_with_stats,
+    count_long_lived_entries,
+    load_baseline,
+)
+from secsentinel.scanners.network import sanitize_url_for_output
 from secsentinel.scanners.sanitize import sanitize_terminal_text
 from secsentinel.scanners.sast.engine import SASTEngine
 from secsentinel.scanners.secrets.engine import SecretScanner
@@ -90,6 +97,8 @@ class LocalScanResult:
     files_scanned: int
     assessment: RiskAssessment
     findings: list[RawFinding]
+    suppressed_count: int = 0
+    long_lived_baseline_count: int = 0
 
 
 def _is_eligible_file(file_name: str, suffix: str) -> bool:
@@ -424,6 +433,7 @@ def _scan_dir_fallback(
 def scan_directory(
     target_dir: Path,
     exclude_patterns: Sequence[str] = (),
+    ignore_file: Path | None = None,
 ) -> LocalScanResult:
     """
     Executa varredura offline (Secrets + SAST Python AST) em um diretório local,
@@ -444,6 +454,19 @@ def scan_directory(
             target_dir, exclude_patterns, secret_scanner, sast_engine
         )
 
+    suppressed_count = 0
+    long_lived_baseline_count = 0
+    if ignore_file is not None:
+        baseline_entries = load_baseline(ignore_file)
+        long_lived_baseline_count = count_long_lived_entries(baseline_entries)
+        findings, suppressed_count = apply_baseline_with_stats(findings, baseline_entries)
+    else:
+        default_baseline = target_dir / DEFAULT_BASELINE_FILENAME
+        if os.path.lexists(default_baseline):
+            baseline_entries = load_baseline(default_baseline, contained_in=target_dir)
+            long_lived_baseline_count = count_long_lived_entries(baseline_entries)
+            findings, suppressed_count = apply_baseline_with_stats(findings, baseline_entries)
+
     if exclude_patterns and files_scanned == 0:
         logger.warning("Nenhum arquivo restante após aplicar padrões --exclude.")
 
@@ -454,12 +477,21 @@ def scan_directory(
         files_scanned=files_scanned,
         assessment=assessment,
         findings=findings,
+        suppressed_count=suppressed_count,
+        long_lived_baseline_count=long_lived_baseline_count,
     )
+
+
+def _format_target_for_output(target: str) -> str:
+    lowered = target.strip().lower()
+    if lowered.startswith(("http://", "https://")):
+        return sanitize_url_for_output(target)
+    return target
 
 
 def format_scan_text(result: LocalScanResult) -> str:
     """Formata o resultado da varredura offline para leitura humana no terminal."""
-    safe_target = sanitize_terminal_text(result.target, single_line=True)
+    safe_target = sanitize_terminal_text(_format_target_for_output(result.target), single_line=True)
     lines = [
         "=" * 78,
         "SecSentinel Local Security Scan",
@@ -508,7 +540,7 @@ def format_scan_text(result: LocalScanResult) -> str:
 def format_scan_json(result: LocalScanResult) -> str:
     """Formata o resultado da varredura offline como JSON estruturado."""
     payload = {
-        "target": result.target,
+        "target": _format_target_for_output(result.target),
         "files_scanned": result.files_scanned,
         "risk_score": result.assessment.risk_score,
         "verdict": result.assessment.verdict.value,

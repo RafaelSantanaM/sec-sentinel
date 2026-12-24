@@ -9,12 +9,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from secsentinel.scanners.local_scanner import (
+    LocalScanResult,
     format_scan_json,
     format_scan_text,
     scan_directory,
 )
 from secsentinel.scanners.sanitize import sanitize_terminal_text
-from secsentinel.services.risk_engine import SecurityVerdict
+from secsentinel.services.risk_engine import SecurityVerdict, calculate_risk_assessment
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -114,7 +115,114 @@ def build_parser() -> argparse.ArgumentParser:
         default="block",
         help="Limiar de veredito para encerrar com código 1 (padrão: block).",
     )
+    scan_dir_parser.add_argument(
+        "--ignore-file",
+        type=Path,
+        default=None,
+        help="Caminho para arquivo .secsentinel-ignore.json de baseline auditável.",
+    )
+
+    probe_url_parser = subparsers.add_parser(
+        "probe-url",
+        help="Executa sondagem Mini-DAST offline contra uma URL HTTP/HTTPS pública.",
+    )
+    probe_url_parser.add_argument(
+        "url",
+        help="URL HTTP/HTTPS alvo para auditoria ativa (anti-SSRF + IP pinning).",
+    )
+    probe_url_parser.add_argument(
+        "--format",
+        choices=["text", "json"],
+        default="text",
+        help="Formato de saída do relatório (padrão: text).",
+    )
+    probe_url_parser.add_argument(
+        "--fail-on",
+        choices=["block", "warn", "none"],
+        default="block",
+        help="Limiar de veredito para encerrar com código 1 (padrão: block).",
+    )
+    probe_url_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=5.0,
+        help="Timeout de requisição em segundos (0.5 a 30.0, padrão: 5.0).",
+    )
+    probe_url_parser.add_argument(
+        "--no-discovery",
+        action="store_true",
+        help="Desabilita sondas de descoberta (/openapi.json, /swagger.json, /docs, /graphql).",
+    )
     return parser
+
+
+def _run_probe_url(args: argparse.Namespace) -> int:
+    timeout = float(args.timeout)
+    if not (0.5 <= timeout <= 30.0):
+        sys.stderr.write("Erro: --timeout deve estar entre 0.5 e 30.0 segundos.\n")
+        return 1
+
+    import httpx
+
+    from secsentinel.scanners.dast.engine import APIProber, SSRFResolutionError
+    from secsentinel.scanners.network import (
+        is_forbidden_hostname,
+        is_forbidden_ip,
+        parse_http_target,
+        parse_ip_literal,
+        sanitize_url_for_output,
+    )
+
+    target_url = str(args.url).strip()
+    safe_target_url = sanitize_url_for_output(target_url)
+    try:
+        _scheme, hostname, _port = parse_http_target(target_url)
+    except (ValueError, UnicodeError) as exc:
+        sys.stderr.write(
+            f"Erro ao validar URL alvo: {sanitize_terminal_text(str(exc), single_line=True)}\n"
+        )
+        return 1
+
+    if is_forbidden_hostname(hostname):
+        sys.stderr.write(
+            "Erro de segurança: SSRF BLOCKED: Hostnames locais ou internos não são permitidos.\n"
+        )
+        return 1
+
+    literal_ip = parse_ip_literal(hostname)
+    if literal_ip is not None and is_forbidden_ip(literal_ip):
+        sys.stderr.write(
+            "Erro de segurança: SSRF BLOCKED: Endereço IP privado, loopback ou reservado.\n"
+        )
+        return 1
+
+    prober = APIProber(
+        timeout_seconds=timeout,
+        probe_discovery=not bool(args.no_discovery),
+    )
+    try:
+        findings = asyncio.run(prober.probe_endpoint(target_url))
+    except SSRFResolutionError as exc:
+        safe_msg = sanitize_terminal_text(str(exc), single_line=True)
+        sys.stderr.write(f"Erro de segurança: {safe_msg}\n")
+        return 1
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, UnicodeError):
+        sys.stderr.write(
+            "Erro ao conectar ao endpoint alvo (URL inválida, falha de rede, TLS ou timeout).\n"
+        )
+        return 1
+
+    findings.sort(key=lambda f: f.cvss_score, reverse=True)
+    assessment = calculate_risk_assessment(findings)
+    result = LocalScanResult(
+        target=safe_target_url,
+        files_scanned=1,
+        assessment=assessment,
+        findings=findings,
+    )
+    output = format_scan_json(result) if args.format == "json" else format_scan_text(result)
+    sys.stdout.write(f"{output}\n")
+    return 1 if _should_fail(result.assessment.verdict, args.fail_on) else 0
 
 
 def _run_command(args: argparse.Namespace) -> int:
@@ -146,16 +254,32 @@ def _run_command(args: argparse.Namespace) -> int:
 
     if args.command == "scan-dir":
         try:
-            result = scan_directory(Path(args.path), exclude_patterns=args.exclude)
+            result = scan_directory(
+                Path(args.path),
+                exclude_patterns=args.exclude,
+                ignore_file=args.ignore_file,
+            )
         except ValueError as exc:
             sys.stderr.write(f"Erro ao executar scan-dir: {sanitize_terminal_text(str(exc))}\n")
             return 1
 
         if args.exclude and result.files_scanned == 0:
             sys.stderr.write("Aviso: nenhum arquivo analisado após aplicar filtros --exclude.\n")
+        if result.suppressed_count > 0:
+            sys.stderr.write(
+                f"Aviso: {result.suppressed_count} achado(s) suprimido(s) pelo baseline.\n"
+            )
+        if result.long_lived_baseline_count > 0:
+            sys.stderr.write(
+                f"Aviso: {result.long_lived_baseline_count} entrada(s) de baseline "
+                "com validade superior a 365 dias.\n"
+            )
         output = format_scan_json(result) if args.format == "json" else format_scan_text(result)
         sys.stdout.write(f"{output}\n")
         return 1 if _should_fail(result.assessment.verdict, args.fail_on) else 0
+
+    if args.command == "probe-url":
+        return _run_probe_url(args)
 
     return 1
 

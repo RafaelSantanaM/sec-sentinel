@@ -88,11 +88,12 @@ flowchart LR
 - **Taxonomia Estruturada:** Todos os achados de Secrets, SAST e DAST expõem os campos opcionais `cwe_id` e `owasp_category` em `RawFinding`, no banco PostgreSQL (`findings`), nos endpoints REST (`FindingRead` / `ScanExecutiveReport`) e na CLI offline (`--format json` e linha `Taxonomia :` no formato texto).
 
 ### 3. Motor Mini-DAST / API Prober (`scanners/dast/engine.py`)
-- Audita endpoints HTTP/HTTPS em execução usando `httpx.AsyncClient` com `follow_redirects=False`:
-  - **Prevenção de DNS Rebinding Anti-SSRF (`validate_target_dns_against_ssrf`):** Resolve o DNS via `socket.getaddrinfo()` antes da conexão HTTP e bloqueia qualquer domínio que resolva para IPs privados (RFC 1918), loopback (`127.0.0.1`, `::1`) ou Cloud Metadata (`169.254.169.254`).
+- Audita endpoints HTTP/HTTPS em execução usando `httpx.AsyncClient` com `follow_redirects=False`, `trust_env=False` e leitura de corpo limitada (`64 KB`) via streaming:
+  - **Prevenção de DNS Rebinding Anti-SSRF com IP Pinning (`resolve_and_validate_target_dns` + `_PinnedHostTransport`):** Reutiliza `scanners/network.py` (CGNAT `100.64.0.0/10`, `.internal`/`.localhost`/`.local`, trailing dots e IPv6 embutidos `::ffff:*`/`6to4`/`Teredo`), resolve o DNS uma única vez, valida todos os IPs e fixa a conexão ao IP validado preservando `Host` e `sni_hostname` TLS.
   - **Auditoria de Security Headers:** Verifica `Strict-Transport-Security` (HSTS), `Content-Security-Policy` (CSP), `X-Content-Type-Options: nosniff`, vazamento de versões no banner `Server` (`DAST-HDR-004`) e vazamento de tecnologia no header `X-Powered-By` (`DAST-HDR-005`).
-  - **Auditoria Ativa de CORS:** Envia cabeçalho `Origin` controlado para detectar reflexão arbitrária combinada com `Access-Control-Allow-Credentials: true` (**CVSS 9.1 - CRITICAL**).
-  - **Sonda de Bypass JWT `alg: none`:** Testa se endpoints protegidos (`401/403`) aceitam tokens JWT forjados sem assinatura criptográfica (**CVSS 9.8 - CRITICAL**).
+  - **Auditoria Ativa de CORS:** Detecta reflexão de origem arbitrária com credenciais (`DAST-CORS-001`, CVSS `9.1`) e `Origin: null` com credenciais (`DAST-CORS-003`, CVSS `8.1`).
+  - **Higiene de Sessão e Cache (ASVS 5.0 V7):** Inspeciona flags `Secure`, `HttpOnly` e `SameSite` em `Set-Cookie` sem jamais registrar valores (`DAST-COOKIE-001`, CVSS `5.4`) e exige `Cache-Control: no-store` sem `public` em respostas `2xx` com sessão/auth (`DAST-CACHE-001`, CVSS `4.3`).
+  - **Sonda de Bypass JWT `alg: none` e Descoberta:** Testa rejeição de JWT sem assinatura (`DAST-JWT-001`, CVSS `9.8`), exposição de `/openapi.json`, `/swagger.json` e `/docs` (`DAST-DISC-001`, CVSS `5.3`) e introspecção GraphQL em `/graphql` (`DAST-DISC-002`, CVSS `5.3`).
 
 ### 4. Motor de Cálculo de Risco e CI/CD Gate (`services/risk_engine.py`)
 - Aplica o **Princípio do Elo Mais Fraco (*Worst-Case Base + Cumulative Penalty*)**: parte do maior CVSS detectado e soma penalidades cumulativas ponderadas por severidade (teto `10.0`), evitando que falhas informativas diluam falhas críticas.
@@ -100,19 +101,22 @@ flowchart LR
 
 ---
 
-## 💻 CLI Offline (`scan-dir` — Dogfooding sem `.env`)
+## 💻 CLI Offline (`scan-dir` e `probe-url` — Dogfooding sem `.env`)
 
-O módulo `secsentinel.scanners.local_scanner` e o subcomando `scan-dir` em `secsentinel.cli` executam varredura local (**Secrets + SAST Python AST**) sem exigir `.env`, `JWT_SECRET_KEY`, PostgreSQL ou Redis. A travessia não segue symlinks (`followlinks=False`), valida contenção no diretório alvo, ignora arquivos binários e aplica limite de **512 KB** por arquivo.
+O módulo `secsentinel.scanners.local_scanner` e os subcomandos `scan-dir` e `probe-url` em `secsentinel.cli` executam auditoria local (**Secrets + SAST Python AST**) e sondagem ativa Mini-DAST sem exigir `.env`, `JWT_SECRET_KEY`, PostgreSQL ou Redis. A travessia não segue symlinks (`followlinks=False`), valida contenção no diretório alvo, ignora arquivos binários, aplica limite de **512 KB** por arquivo e suporta baseline auditável `.secsentinel-ignore.json` (*fail-closed*, com `owner`, `reason` e `expires_at`).
 
 ```bash
 # Varredura legível no terminal (retorna exit code 1 se veredito == BLOCK)
 python -m secsentinel.cli scan-dir .
 
-# Saída estruturada em JSON ignorando testes e falhando a partir de WARN
-python -m secsentinel.cli scan-dir . --format json --exclude tests --fail-on warn
+# Saída estruturada em JSON ignorando testes, baseline explícito e falhando em WARN
+python -m secsentinel.cli scan-dir . --format json --exclude tests --ignore-file .secsentinel-ignore.json --fail-on warn
 
 # Modo apenas relatório (sempre exit code 0 quando o diretório é válido)
 python -m secsentinel.cli scan-dir ./src --fail-on none
+
+# Sondagem DAST offline com anti-SSRF e IP pinning (sem sondas de descoberta)
+python -m secsentinel.cli probe-url https://api.exemplo.com/v1/health --timeout 5 --no-discovery --format json
 ```
 
 ---

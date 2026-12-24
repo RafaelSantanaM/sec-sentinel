@@ -237,3 +237,68 @@ def run_untrusted(user_input: str):
         assert by_prefix["[SAST-EXEC-001"]["owasp_category"] == "A05:2025"
         assert by_prefix["[DAST-HDR-001"]["cwe_id"] == "CWE-319"
         assert by_prefix["[DAST-HDR-001"]["owasp_category"] == "A02:2025"
+
+
+@pytest.mark.asyncio
+async def test_scan_repo_truncates_finding_fields_and_widens_file_path() -> None:
+    """RT-P3-16: garante String(2048) em file_path e truncamento seguro no repositório."""
+    assert Finding.__table__.c.file_path.type.length == 2048
+
+    added_models: list[object] = []
+
+    class FakeSession:
+        def add(self, obj: object) -> None:
+            added_models.append(obj)
+
+        async def commit(self) -> None:
+            return None
+
+    repo = ScanRepository(session=FakeSession())  # type: ignore[arg-type]
+    scan = Scan(
+        id=uuid4(),
+        target="https://api.example.com",
+        scan_type=ScanType.API_AUDIT,
+        status=ScanStatus.RUNNING,
+        triggered_by_id=uuid4(),
+        risk_score=0.0,
+    )
+
+    async def fake_get_by_id(_scan_id: UUID) -> Scan | None:
+        return scan
+
+    repo.get_by_id = fake_get_by_id  # type: ignore[method-assign]
+
+    long_raw = RawFinding(
+        category=ScannerCategory.DAST,
+        severity=SeverityLevel.MEDIUM,
+        cvss_score=5.3,
+        title="T" * 400,
+        description="desc",
+        remediation="rem",
+        file_path="https://example.com/" + ("a" * 2500),
+        cwe_id="CWE-" + ("9" * 50),
+        owasp_category="A02:" + ("2" * 80),
+    )
+    none_path_raw = RawFinding(
+        category=ScannerCategory.SAST,
+        severity=SeverityLevel.LOW,
+        cvss_score=3.0,
+        title="Short",
+        description="desc",
+        remediation="rem",
+        file_path=None,
+    )
+
+    await repo.complete_scan_with_findings(scan, [long_raw, none_path_raw], risk_score=5.3)
+
+    assert len(added_models) == 2
+    persisted = added_models[0]
+    assert isinstance(persisted, Finding)
+    assert len(persisted.title) == 255
+    assert persisted.file_path is not None and len(persisted.file_path) == 2048
+    assert persisted.cwe_id is not None and len(persisted.cwe_id) == 32
+    assert persisted.owasp_category is not None and len(persisted.owasp_category) == 64
+
+    persisted_none = added_models[1]
+    assert isinstance(persisted_none, Finding)
+    assert persisted_none.file_path is None

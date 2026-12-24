@@ -1,15 +1,27 @@
 from datetime import datetime
-from ipaddress import ip_address
-from urllib.parse import urlparse
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from secsentinel.models.finding import ScannerCategory, SeverityLevel
 from secsentinel.models.scan import ScanStatus, ScanType
+from secsentinel.scanners.network import (
+    BLOCKED_HOSTNAMES,
+    is_forbidden_hostname,
+    is_forbidden_ip,
+    parse_http_target,
+    parse_ip_literal,
+)
 from secsentinel.services.risk_engine import SecurityVerdict
 
-BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain", "metadata.google.internal"}
+__all__ = [
+    "BLOCKED_HOSTNAMES",
+    "FindingRead",
+    "ScanCreate",
+    "ScanEnqueueResponse",
+    "ScanExecutiveReport",
+    "ScanRead",
+]
 
 
 class FindingRead(BaseModel):
@@ -58,34 +70,19 @@ class ScanCreate(BaseModel):
         3. Se o host for um IP literal, bloqueia loopback (127.0.0.1, ::1), redes privadas
            (10.x, 172.16-31.x, 192.168.x) e Link-Local/AWS IMDS (169.254.169.254).
         """
-        parsed = urlparse(v.strip())
-        if parsed.scheme not in ("http", "https"):
-            raise ValueError("Esquema de URL inválido. Apenas http:// e https:// são permitidos.")
+        _scheme, hostname, _port = parse_http_target(v)
 
-        hostname = (parsed.hostname or "").lower()
-        if not hostname:
-            raise ValueError("A URL alvo deve conter um hostname válido.")
-
-        if hostname in BLOCKED_HOSTNAMES or hostname.endswith(".internal"):
+        if is_forbidden_hostname(hostname):
             raise ValueError("SSRF BLOCKED: Hostnames locais ou internos não são permitidos.")
 
-        # Verifica se o hostname é um endereço IP literal (IPv4 ou IPv6)
-        try:
-            ip = ip_address(hostname)
-        except ValueError:
-            # Não é um IP literal (é um domínio como github.com), segue normalmente
+        # Verifica se o hostname é um endereço IP literal (IPv4 ou IPv6, inclusive embutidos)
+        ip = parse_ip_literal(hostname)
+        if ip is None:
             return v.strip()
 
-        if (
-            ip.is_loopback
-            or ip.is_private
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        ):
+        if is_forbidden_ip(ip):
             raise ValueError(
-                f"SSRF BLOCKED: O endereço IP '{ip}' pertence a uma faixa privada, "
+                f"SSRF BLOCKED: O endereço IP '{ip.compressed}' pertence a uma faixa privada, "
                 "loopback ou reservada (ex: Cloud Metadata 169.254.169.254)."
             )
 
