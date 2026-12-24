@@ -114,9 +114,9 @@ flowchart LR
 
 ---
 
-## 💻 CLI Offline (`scan-dir` e `probe-url` — Dogfooding sem `.env`)
+## 💻 CLI Offline (`scan-dir`, `probe-url`, `sync-intel` e `intel-status`)
 
-O módulo `secsentinel.scanners.local_scanner` e os subcomandos `scan-dir` e `probe-url` em `secsentinel.cli` executam auditoria local (**Secrets + SAST Python AST + Supply Chain/SCA**) e sondagem ativa Mini-DAST sem exigir `.env`, `JWT_SECRET_KEY`, PostgreSQL ou Redis. A travessia não segue symlinks (`followlinks=False`), valida contenção no diretório alvo, ignora arquivos binários, aplica limite de **512 KB** por arquivo e suporta baseline auditável `.secsentinel-ignore.json` (*fail-closed*, lookup `O(F + E)` e política opcional `--max-baseline-days`).
+O módulo `secsentinel.scanners.local_scanner` e os subcomandos `scan-dir`, `probe-url` e `intel-status` em `secsentinel.cli` executam auditoria local (**Secrets + SAST Python AST + Supply Chain/SCA**), sondagem ativa Mini-DAST e inspeção de snapshot CISA KEV/EPSS sem exigir `.env`, `JWT_SECRET_KEY`, PostgreSQL ou Redis. O subcomando explícito `sync-intel` baixa e verifica os feeds oficiais (`www.cisa.gov` e `api.first.org`) gravando um snapshot atômico com integridade SHA-256. A travessia não segue symlinks (`followlinks=False`), valida contenção no diretório alvo, ignora arquivos binários, aplica limite de **512 KB** por arquivo e suporta baseline auditável `.secsentinel-ignore.json` (*fail-closed*, lookup `O(F + E)` e política opcional `--max-baseline-days`).
 
 ```bash
 # Varredura legível no terminal (retorna exit code 1 se veredito == BLOCK)
@@ -127,6 +127,15 @@ python -m secsentinel.cli scan-dir . --format json --exclude tests --ignore-file
 
 # Enriquecimento online opt-in de dependências fixadas via api.osv.dev
 python -m secsentinel.cli scan-dir . --check-osv --fail-on block
+
+# Sincronização oficial de Threat Intelligence (CISA KEV + FIRST EPSS)
+python -m secsentinel.cli sync-intel --format json
+
+# Inspeção 100% offline do snapshot local (falha se MISSING/STALE/CORRUPTED)
+python -m secsentinel.cli intel-status --max-age-hours 48 --fail-if-stale
+
+# Varredura offline usando snapshot específico (ou desabilitando enriquecimento com --no-intel)
+python -m secsentinel.cli scan-dir . --intel-dir /var/lib/secsentinel/intel
 
 # Modo apenas relatório (sempre exit code 0 quando o diretório é válido)
 python -m secsentinel.cli scan-dir ./src --fail-on none
@@ -172,6 +181,7 @@ Embora a avaliação local seja feita com **Zero Friction via Docker Compose** (
   - [`0003-dast-asvs5-dns-pinning-and-baseline.md`](docs/adr/0003-dast-asvs5-dns-pinning-and-baseline.md)
   - [`0004-supply-chain-sca-and-fail-closed-env.md`](docs/adr/0004-supply-chain-sca-and-fail-closed-env.md)
   - [`0005-risk-engine-v2-k8s-netpol-and-oss-release.md`](docs/adr/0005-risk-engine-v2-k8s-netpol-and-oss-release.md)
+  - [`0006-threat-intel-auto-sync-cisa-kev-epss.md`](docs/adr/0006-threat-intel-auto-sync-cisa-kev-epss.md)
 - **Comunidade & Governança:** [`LICENSE`](LICENSE) (MIT), [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md) e [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
@@ -191,3 +201,5 @@ Embora a avaliação local seja feita com **Zero Friction via Docker Compose** (
 | `POST` | `/api/v1/scans` | Enfileira uma auditoria assíncrona (`pr_audit`, `api_audit`, `full_audit`) | Autenticado (`202 Accepted`, Rate Limited `20/minute`) |
 | `GET` | `/api/v1/scans/{scan_id}` | Consulta o status e achados brutos do Scan | Autenticado + Anti-BOLA |
 | `GET` | `/api/v1/scans/{scan_id}/report` | Gera o **Relatório Executivo** com `risk_score` e veredito (`PASS`/`WARN`/`BLOCK`) | Autenticado + Anti-BOLA |
+| `GET` | `/api/v1/intel/status` | Exibe status e métricas do snapshot CISA KEV / FIRST EPSS (sem paths locais) | Autenticado |
+| `POST` | `/api/v1/intel/sync` | Enfileira sincronização imediata dos feeds oficiais (também agendada via Celery Beat) | RBAC: `ADMIN` (`202 Accepted`, Rate Limited `5/minute`) |

@@ -7,6 +7,33 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e
 
 ## [Unreleased]
 
+### Adicionado
+- **Threat Intelligence Auto-Sync Oficial (CISA KEV & FIRST EPSS) — Onda 6:**
+  - Novo pacote de domínio puro `src/secsentinel/intel/` (`__init__.py`, `store.py`, `feeds.py`,
+    `enricher.py`), com `store.py` e `enricher.py` em stdlib pura e importação *lazy* de
+    `feeds.py` (`httpx`) para preservar execução offline.
+  - Persistência atômica (`0o700`, `tempfile` + `fsync` + `os.replace`) em
+    `threat-intel-snapshot.json` com proteção anti-symlink (`O_NOFOLLOW`), teto de `16 MiB`,
+    validação estrita de esquema v1/CVEs/EPSS e integridade SHA-256 canônica verificada via
+    `hmac.compare_digest`.
+  - Sincronização oficial (`https://www.cisa.gov/...` e `https://api.first.org/data/v1/epss`)
+    com allowlist estrita de hosts, `follow_redirects=False`, `trust_env=False`,
+    `Accept-Encoding: identity`, leitura limitada `aiter_raw()`, lotes de `100` CVEs
+    (`Semaphore(4)`), *fail-closed* para CISA KEV e fallback com preservação de cache EPSS.
+  - Campo aditivo `cve_ids: tuple[str, ...] = ()` em `RawFinding`, populado em `SCA-COMP-001`
+    (`supply_chain/engine.py`) e `SCA-OSV-001` (`osv_client.py`), enriquecendo achados sem
+    rebaixamento em `local_scanner.py` e `ScanService` antes do `RiskEngine` v2.
+  - Subcomandos CLI `sync-intel` e `intel-status` (offline) e flags `--intel-dir`/`--no-intel`
+    em `scan-dir`.
+  - Endpoints `GET /api/v1/intel/status` (autenticado, sem paths locais — `CWE-209`) e
+    `POST /api/v1/intel/sync` (RBAC `ADMIN`, HTTP `202 Accepted`, dispatcher injetável).
+  - Agendamento periódico via Celery Beat (`secsentinel.sync_threat_intel`, JSON-only),
+    configurações `THREAT_INTEL_*` em `core/config.py`, diretório `/var/lib/secsentinel/intel`
+    no `Dockerfile` e serviço `beat` + volume `inteldata` (`api:ro`, `worker:rw`) no
+    `docker-compose.yml`.
+  - ADR `docs/adr/0006-threat-intel-auto-sync-cisa-kev-epss.md` e suíte
+    `tests/unit/test_threat_intel.py`.
+
 ## [0.2.0] - 2026-12-24
 
 ### Adicionado
