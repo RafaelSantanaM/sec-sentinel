@@ -792,3 +792,271 @@ def test_rt11_cli_probe_url_handles_invalid_url_and_userinfo_without_leak(
     assert "secret_tok" not in err_invalid
     assert "leakMe123" not in err_invalid
     assert "Traceback" not in err_invalid
+
+
+def test_scan_directory_runs_supply_chain_and_max_baseline_days(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Valida Motor 4 no scan-dir (requirements*.txt), --max-baseline-days e --check-osv."""
+    from datetime import UTC, datetime, timedelta
+
+    from secsentinel.models.finding import ScannerCategory, SeverityLevel
+    from secsentinel.scanners.base import RawFinding
+    from secsentinel.scanners.supply_chain.osv_client import OSVQueryError, PinnedPackage
+
+    today_utc = datetime.now(UTC).date()
+    too_long = (today_utc + timedelta(days=120)).isoformat()
+
+    (tmp_path / "requirements-prod.txt").write_text("httpx==0.27.2\nrequests\n", encoding="utf-8")
+    (tmp_path / ".secsentinel-ignore.json").write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "rule_id": "SCA-DEP-001",
+                        "file_path": "requirements-prod.txt",
+                        "line_number": 2,
+                        "reason": "Exceção excedendo TTL máximo.",
+                        "owner": "appsec@secsentinel.io",
+                        "expires_at": too_long,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Sem --max-baseline-days, entrada de 120 dias suprime SCA-DEP-001
+    # (files_scanned=2 inclui requirements-prod.txt e .secsentinel-ignore.json)
+    res_default = scan_directory(tmp_path)
+    assert res_default.files_scanned == 2
+    assert not any(f.title.startswith("[SCA-DEP-001]") for f in res_default.findings)
+
+    # Com --max-baseline-days 90, entrada é rejeitada (fail-closed)
+    res_strict = scan_directory(tmp_path, max_baseline_days=90)
+    assert any(f.title.startswith("[SCA-DEP-001]") for f in res_strict.findings)
+
+    # Validação de flag inválida (< 1)
+    assert cli_main(["scan-dir", str(tmp_path), "--max-baseline-days", "0"]) == 1
+    assert "--max-baseline-days" in capsys.readouterr().err
+
+    # --check-osv feliz (mockando chamada HTTP externa)
+    async def fake_osv(packages: list[PinnedPackage]) -> list[RawFinding]:
+        assert any(p.name == "httpx" and p.version == "0.27.2" for p in packages)
+        return [
+            RawFinding(
+                category=ScannerCategory.SUPPLY_CHAIN,
+                severity=SeverityLevel.HIGH,
+                cvss_score=7.5,
+                title="[SCA-OSV-001] Vulnerabilidade Conhecida em Dependência (GHSA-mock)",
+                description="mock osv finding",
+                remediation="upgrade",
+                file_path="requirements-prod.txt",
+                line_number=1,
+                cwe_id="CWE-1395",
+                owasp_category="A03:2025",
+            )
+        ]
+
+    monkeypatch.setattr(
+        "secsentinel.scanners.supply_chain.osv_client.query_osv_vulnerabilities",
+        fake_osv,
+    )
+    assert (
+        cli_main(
+            [
+                "scan-dir",
+                str(tmp_path),
+                "--check-osv",
+                "--max-baseline-days",
+                "90",
+                "--format",
+                "json",
+                "--fail-on",
+                "block",
+            ]
+        )
+        == 1
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["category_breakdown"]["supply_chain"] >= 2
+
+    # --check-osv com OSVQueryError -> mensagem sanitizada sem traceback
+    async def fail_osv(_packages: list[PinnedPackage]) -> list[RawFinding]:
+        raise OSVQueryError("Falha simulada\x1b[31m")
+
+    monkeypatch.setattr(
+        "secsentinel.scanners.supply_chain.osv_client.query_osv_vulnerabilities",
+        fail_osv,
+    )
+    assert cli_main(["scan-dir", str(tmp_path), "--check-osv"]) == 1
+    err = capsys.readouterr().err
+    assert "Erro ao consultar OSV" in err
+    assert "\x1b" not in err
+    assert "Traceback" not in err
+
+
+def test_rt12_rt13_rt14abd_bounds_no_httpx_json_counts_and_running_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """RT-12/13/14a/b/d: bounds int, modo offline sem httpx, JSON counts e loop ativo."""
+    import asyncio
+    import sys
+
+    from secsentinel.scanners.baseline import validate_days_bound
+
+    with pytest.raises(ValueError):
+        validate_days_bound(True, "--max-baseline-days")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        validate_days_bound(9999999, "--max-baseline-days")
+    assert validate_days_bound(90, "--max-baseline-days") == 90
+    assert cli_main(["scan-dir", str(tmp_path), "--max-baseline-days", "9999999"]) == 1
+    assert "3650" in capsys.readouterr().err
+
+    (tmp_path / "reqs.txt").write_text("httpx==0.27.2\nrequests\n", encoding="utf-8")
+
+    # RT-13: scan-dir offline funciona sem httpx; --check-osv falha com exit 1 limpo
+    monkeypatch.setitem(sys.modules, "httpx", None)
+    monkeypatch.delitem(sys.modules, "secsentinel.scanners.supply_chain.osv_client", raising=False)
+    assert cli_main(["scan-dir", str(tmp_path), "--format", "json", "--fail-on", "none"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["suppressed_count"] == 0
+    assert payload["long_lived_baseline_count"] == 0
+    assert payload["total_findings"] == 1
+
+    assert cli_main(["scan-dir", str(tmp_path), "--check-osv"]) == 1
+    assert "httpx" in capsys.readouterr().err
+
+    # RT-14d: scan_directory(check_osv=True) funciona dentro de event loop já ativo
+    from secsentinel.models.finding import ScannerCategory, SeverityLevel
+    from secsentinel.scanners.base import RawFinding
+    from secsentinel.scanners.supply_chain import engine as sc_engine
+
+    monkeypatch.undo()
+
+    async def fake_osv_async(_pkgs: list[sc_engine.PinnedPackage]) -> list[RawFinding]:
+        return [
+            RawFinding(
+                category=ScannerCategory.SUPPLY_CHAIN,
+                severity=SeverityLevel.HIGH,
+                cvss_score=7.5,
+                title="[SCA-OSV-001] LoopTest",
+                description="ok",
+                remediation="upgrade",
+                file_path="reqs.txt",
+                line_number=1,
+                cwe_id="CWE-1395",
+                owasp_category="A03:2025",
+            )
+        ]
+
+    monkeypatch.setattr(
+        "secsentinel.scanners.supply_chain.osv_client.query_osv_vulnerabilities",
+        fake_osv_async,
+    )
+
+    async def invoke_in_loop() -> None:
+        res = scan_directory(tmp_path, check_osv=True)
+        assert any("LoopTest" in f.title for f in res.findings)
+
+    asyncio.run(invoke_in_loop())
+
+
+def test_rt04_alembic_supply_chain_migration_sqlite_and_downgrade_guard(
+    tmp_path: Path,
+) -> None:
+    """RT-04: valida upgrade SQLite, CHECK constraint e bloqueio fail-closed no downgrade."""
+    import importlib.util
+
+    import sqlalchemy as sa
+    from alembic.operations import Operations
+    from alembic.runtime.migration import MigrationContext
+
+    repo_root = Path(__file__).resolve().parents[2]
+    versions_dir = repo_root / "alembic" / "versions"
+
+    def _load_mig(filename: str) -> object:
+        spec = importlib.util.spec_from_file_location(filename, versions_dir / filename)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    init_mod = _load_mig("6d8a16076670_initial_schema.py")
+    mig_mod = _load_mig("e7f9a1b2c3d5_add_supply_chain_category.py")
+
+    db_path = tmp_path / "migration_test.sqlite3"
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            init_mod.upgrade()  # type: ignore[attr-defined]
+            mig_mod.upgrade()  # type: ignore[attr-defined]
+
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                "INSERT INTO users "
+                "(id, email, hashed_password, role, is_active, created_at, updated_at) "
+                "VALUES ('00000000000000000000000000000001', 'u@t.io', 'h', 'ADMIN', 1, "
+                "'2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z')"
+            )
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO scans "
+                "(id, target, scan_type, status, triggered_by_id, risk_score, "
+                "created_at, updated_at) VALUES ('00000000000000000000000000000002', "
+                "'t', 'PR_AUDIT', 'COMPLETED', '00000000000000000000000000000001', 0.0, "
+                "'2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z')"
+            )
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO findings (id, scan_id, category, severity, cvss_score, "
+                "title, description, remediation, created_at, updated_at) VALUES "
+                "('00000000000000000000000000000003', '00000000000000000000000000000002', "
+                "'SUPPLY_CHAIN', 'HIGH', 7.5, 't', 'd', 'r', "
+                "'2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z')"
+            )
+        )
+        with pytest.raises(sa.exc.IntegrityError):
+            conn.execute(
+                sa.text(
+                    "INSERT INTO findings (id, scan_id, category, severity, cvss_score, "
+                    "title, description, remediation, created_at, updated_at) VALUES "
+                    "('00000000000000000000000000000004', '00000000000000000000000000000002', "
+                    "'INVALID', 'HIGH', 7.5, 't', 'd', 'r', "
+                    "'2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z')"
+                )
+            )
+
+    with engine.begin() as conn:
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            with pytest.raises(RuntimeError, match="Cannot downgrade"):
+                mig_mod.downgrade()  # type: ignore[attr-defined]
+
+    with engine.begin() as conn:
+        conn.execute(sa.text("DELETE FROM findings WHERE category = 'SUPPLY_CHAIN'"))
+    with engine.begin() as conn:
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            mig_mod.downgrade()  # type: ignore[attr-defined]
+
+    with engine.begin() as conn:
+        with pytest.raises(sa.exc.IntegrityError):
+            conn.execute(
+                sa.text(
+                    "INSERT INTO findings (id, scan_id, category, severity, cvss_score, "
+                    "title, description, remediation, created_at, updated_at) VALUES "
+                    "('00000000000000000000000000000005', '00000000000000000000000000000002', "
+                    "'SUPPLY_CHAIN', 'HIGH', 7.5, 't', 'd', 'r', "
+                    "'2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z')"
+                )
+            )
+    engine.dispose()

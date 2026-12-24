@@ -89,7 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     scan_dir_parser = subparsers.add_parser(
         "scan-dir",
-        help="Executa varredura offline (Secrets + SAST) em um diretório local.",
+        help="Executa varredura offline (Secrets + SAST + Supply Chain/SCA) em um diretório local.",
     )
     scan_dir_parser.add_argument(
         "path",
@@ -120,6 +120,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Caminho para arquivo .secsentinel-ignore.json de baseline auditável.",
+    )
+    scan_dir_parser.add_argument(
+        "--check-osv",
+        action="store_true",
+        default=False,
+        help="Habilita enriquecimento online opt-in de dependências fixadas via api.osv.dev.",
+    )
+    scan_dir_parser.add_argument(
+        "--max-baseline-days",
+        type=int,
+        default=None,
+        help="Validade máxima permitida (em dias, >= 1) para entradas de baseline.",
     )
 
     probe_url_parser = subparsers.add_parser(
@@ -253,15 +265,50 @@ def _run_command(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "scan-dir":
-        try:
-            result = scan_directory(
-                Path(args.path),
-                exclude_patterns=args.exclude,
-                ignore_file=args.ignore_file,
-            )
-        except ValueError as exc:
-            sys.stderr.write(f"Erro ao executar scan-dir: {sanitize_terminal_text(str(exc))}\n")
-            return 1
+        from secsentinel.scanners.baseline import validate_days_bound
+
+        if args.max_baseline_days is not None:
+            try:
+                validate_days_bound(args.max_baseline_days, "--max-baseline-days")
+            except ValueError as exc:
+                sys.stderr.write(f"Erro: {sanitize_terminal_text(str(exc), single_line=True)}\n")
+                return 1
+
+        if args.check_osv:
+            try:
+                from secsentinel.scanners.supply_chain.osv_client import OSVQueryError
+            except ImportError:
+                sys.stderr.write(
+                    "Erro: dependência opcional de rede ('httpx') indisponível para --check-osv.\n"
+                )
+                return 1
+            try:
+                result = scan_directory(
+                    Path(args.path),
+                    exclude_patterns=args.exclude,
+                    ignore_file=args.ignore_file,
+                    check_osv=True,
+                    max_baseline_days=args.max_baseline_days,
+                )
+            except ValueError as exc:
+                sys.stderr.write(f"Erro ao executar scan-dir: {sanitize_terminal_text(str(exc))}\n")
+                return 1
+            except OSVQueryError as exc:
+                safe_osv = sanitize_terminal_text(str(exc), single_line=True)
+                sys.stderr.write(f"Erro ao consultar OSV: {safe_osv}\n")
+                return 1
+        else:
+            try:
+                result = scan_directory(
+                    Path(args.path),
+                    exclude_patterns=args.exclude,
+                    ignore_file=args.ignore_file,
+                    check_osv=False,
+                    max_baseline_days=args.max_baseline_days,
+                )
+            except ValueError as exc:
+                sys.stderr.write(f"Erro ao executar scan-dir: {sanitize_terminal_text(str(exc))}\n")
+                return 1
 
         if args.exclude and result.files_scanned == 0:
             sys.stderr.write("Aviso: nenhum arquivo analisado após aplicar filtros --exclude.\n")

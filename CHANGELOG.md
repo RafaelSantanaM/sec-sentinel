@@ -8,6 +8,45 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e
 ## [Unreleased]
 
 ### Adicionado
+- **Supply Chain / SCA (Motor 4), `ENVIRONMENT` Fail-Closed e Baseline `RT-14` — PR #5 (Onda 4):**
+  - `ScannerCategory.SUPPLY_CHAIN = "supply_chain"` em `src/secsentinel/models/finding.py` com
+    migração Alembic reversível `alembic/versions/e7f9a1b2c3d5_add_supply_chain_category.py`.
+  - Novo pacote de domínio puro `src/secsentinel/scanners/supply_chain/` (`__init__.py`,
+    `engine.py`, `osv_client.py`), sem dependências de `pyyaml`, FastAPI, SQLAlchemy, Redis ou
+    `core.config.settings`:
+    - GitHub Actions: `SCA-GHA-001` (actions sem SHA-1 de 40 hex; ignora `./` e `docker://`
+      salvo `:latest`), `SCA-GHA-002` (injeção de contextos `github.event.*` / `github.head_ref`
+      em `run:` inline ou bloco `|`/`>`) e `SCA-GHA-003` (`permissions: write-all`).
+    - Python (`requirements*.txt` e `pyproject.toml` via stdlib `tomllib`) e Node
+      (`package.json` via `safe_json_loads`): `SCA-DEP-001` (pacotes não fixados, curingas `*`,
+      `latest`, `http://`, `git+http://` e VCS `@main`/`@master`, preservando limites `>=`
+      válidos em `pyproject.toml`), `SCA-COMP-001` (base curada 2025–2026 com normalização
+      PEP 503, remoção de extras e comparação semver por intervalos) e `SCA-NPM-001`
+      (lifecycle hooks npm suspeitos).
+    - Enriquecimento online *opt-in* via `https://api.osv.dev/v1/querybatch` (`--check-osv` /
+      `check_osv=True`), em lotes de até `100` (teto `500`), `follow_redirects=False`,
+      `trust_env=False`, `Accept-Encoding: identity`, bloqueio de respostas comprimidas e
+      leitura bruta `aiter_raw()` limitada a `512 KiB` (`SCA-OSV-001`).
+  - Integração em `local_scanner.py` (incl. elegibilidade para `requirements*.txt`) e CLI
+    `scan-dir` (`--check-osv`, `--max-baseline-days` com tratamento sanitizado de
+    `OSVQueryError`).
+  - Dogfooding em `.github/workflows/ci.yml`: pinagem de `actions/checkout` e
+    `actions/setup-python` em SHAs completos de 40 caracteres.
+  - `RT-14` em `scanners/baseline.py`: índice `(rule_id, file_path)` tornando
+    `apply_baseline_with_stats()` `O(F + E)` e política `max_ttl_days` *fail-closed* em
+    `load_baseline()`.
+  - Hardening Red Team → Blue Team PR #5 (`RT-01`..`RT-13`, `RT-14a..d`, `RT-14f`, `RT-14g`):
+    `redact_and_sanitize()` compartilhado (`sanitize.py`), `validate_days_bound()` (`1..3650`,
+    sem `bool`), migração `e7f9a1b2c3d5` endurecida (SQLite batch + PostgreSQL CHECK explícito
+    + guarda *fail-closed* em `downgrade()`), `osv_client.py` com deduplicação pré-teto,
+    validação de tamanho de lote, enriquecimento `GET /v1/vulns/{id}` (`Semaphore(5)`,
+    `max_enrich=100`) e calculadora CVSS v3.0/v3.1 pura em stdlib; `engine.py` com `docker://`
+    `@sha256:<64hex>`, extrator linear `extract_gha_expressions()`, `.github/actions/*/action.yml`,
+    âncoras YAML de salto único, `iter_logical_lines()`, `--trusted-host`/índices pip,
+    PEP 735/Poetry/`TOMLDecodeError` logado, aliases `npm:`, ranges `N.x`, anti-ofuscação em
+    hooks npm, imports *lazy* sem `httpx` offline, `suppressed_count`/`long_lived_baseline_count`
+    no JSON e suporte a event loop ativo em `_run_osv_sync()`. (`RT-14e` e CVSS v4.0 → PR #6.)
+  - Documentação: ADR `docs/adr/0004-supply-chain-sca-and-fail-closed-env.md`.
 - **DAST ASVS 5.0, Anti-DNS Rebinding (IP Pinning), `probe-url` e Baseline — PR #4 (Onda 3):**
   - Validador SSRF compartilhado (`src/secsentinel/scanners/network.py`, puro stdlib):
     bloqueia CGNAT (`100.64.0.0/10`), sufixos `.internal`/`.localhost`/`.local`, `metadata.goog`,
@@ -124,6 +163,8 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e
   `docs/adr/0002-sast-2026-and-finding-taxonomy.md`, além deste `CHANGELOG.md`.
 
 ### Segurança
+- `Settings.ENVIRONMENT` (`src/secsentinel/core/config.py`) tornou-se obrigatório (*fail-closed*,
+  sem default `"development"`), impedindo inicialização acidental em modo permissivo.
 - Guard *fail-fast* em `seed_demo_data()` (`src/secsentinel/seed.py`) restringindo a execução
   exclusivamente a `development` e `testing` (CWE-1392 / OWASP A07:2025).
 - Imports *lazy* de banco/segurança/settings em `src/secsentinel/cli.py` para manter o

@@ -221,6 +221,7 @@ def run_untrusted(user_input: str):
         assert report["category_breakdown"]["secrets"] >= 1
         assert report["category_breakdown"]["sast"] >= 1
         assert report["category_breakdown"]["dast"] >= 1
+        assert report["category_breakdown"]["supply_chain"] == 0
 
         # Verifica que os achados estão ordenados do maior CVSS para o menor
         cvss_list = [f["cvss_score"] for f in report["findings"]]

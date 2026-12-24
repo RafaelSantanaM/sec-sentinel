@@ -123,3 +123,17 @@ def test_environment_testing_is_accepted_and_docs_disabled_only_in_production(
     assert prod_app.redoc_url is None
     assert prod_app.openapi_url is None
 
+
+def test_missing_environment_raises_validation_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Garante fail-closed: omitir ENVIRONMENT levanta ValidationError na inicialização."""
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(  # type: ignore[call-arg]
+            _env_file=None,
+            JWT_SECRET_KEY=SecretStr(secrets.token_hex(32)),
+            POSTGRES_USER="user",
+            POSTGRES_PASSWORD=SecretStr("password"),
+            POSTGRES_DB="db",
+        )
+    assert "ENVIRONMENT" in str(exc_info.value)
+

@@ -1,4 +1,6 @@
+import asyncio
 import codecs
+import concurrent.futures
 import json
 import logging
 import os
@@ -14,11 +16,17 @@ from secsentinel.scanners.baseline import (
     apply_baseline_with_stats,
     count_long_lived_entries,
     load_baseline,
+    validate_days_bound,
 )
 from secsentinel.scanners.network import sanitize_url_for_output
 from secsentinel.scanners.sanitize import sanitize_terminal_text
 from secsentinel.scanners.sast.engine import SASTEngine
 from secsentinel.scanners.secrets.engine import SecretScanner
+from secsentinel.scanners.supply_chain.engine import (
+    PinnedPackage,
+    SupplyChainScanner,
+    is_requirements_path,
+)
 from secsentinel.services.risk_engine import RiskAssessment, calculate_risk_assessment
 
 logger = logging.getLogger(__name__)
@@ -91,7 +99,7 @@ _POSIX_DIR_FD_SUPPORTED = (
 
 @dataclass(frozen=True, slots=True)
 class LocalScanResult:
-    """Resultado consolidado de uma varredura offline de diretório (Secrets + SAST)."""
+    """Resultado consolidado de varredura offline (Secrets + SAST + Supply Chain/SCA)."""
 
     target: str
     files_scanned: int
@@ -101,10 +109,12 @@ class LocalScanResult:
     long_lived_baseline_count: int = 0
 
 
-def _is_eligible_file(file_name: str, suffix: str) -> bool:
+def _is_eligible_file(file_name: str, suffix: str, rel_posix: str = "") -> bool:
     name_lower = file_name.lower()
-    if name_lower in SPECIAL_FILENAMES or name_lower.startswith(
-        (".env.", "dockerfile.", "containerfile.")
+    if (
+        name_lower in SPECIAL_FILENAMES
+        or name_lower.startswith((".env.", "dockerfile.", "containerfile."))
+        or is_requirements_path(rel_posix or file_name)
     ):
         return True
     return suffix.lower() in TEXT_EXTENSIONS
@@ -304,11 +314,18 @@ def _scan_file_content(
     file_name: str,
     secret_scanner: SecretScanner,
     sast_engine: SASTEngine,
+    supply_chain_scanner: SupplyChainScanner,
     findings: list[RawFinding],
+    pinned_packages: list[PinnedPackage] | None = None,
 ) -> None:
     findings.extend(secret_scanner.scan_text(content, file_path=rel_posix))
     if Path(file_name).suffix.lower() == ".py":
         findings.extend(sast_engine.scan_code(content, file_path=rel_posix))
+    findings.extend(supply_chain_scanner.scan_file(content, file_path=rel_posix))
+    if pinned_packages is not None:
+        pinned_packages.extend(
+            supply_chain_scanner.extract_pinned_packages(content, file_path=rel_posix)
+        )
 
 
 def _scan_dir_posix_fd(
@@ -316,6 +333,8 @@ def _scan_dir_posix_fd(
     exclude_patterns: Sequence[str],
     secret_scanner: SecretScanner,
     sast_engine: SASTEngine,
+    supply_chain_scanner: SupplyChainScanner,
+    pinned_packages: list[PinnedPackage] | None = None,
 ) -> tuple[int, list[RawFinding]]:
     cloexec = int(getattr(os, "O_CLOEXEC", 0))
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | cloexec
@@ -358,9 +377,9 @@ def _scan_dir_posix_fd(
                 os.close(child_fd)
 
         for file_name in sorted(files):
-            if not _is_eligible_file(file_name, Path(file_name).suffix):
-                continue
             rel_posix = f"{rel_prefix}/{file_name}" if rel_prefix else file_name
+            if not _is_eligible_file(file_name, Path(file_name).suffix, rel_posix):
+                continue
             if exclude_patterns and _is_excluded(rel_posix, file_name, exclude_patterns):
                 continue
             content = _read_eligible_text(file_name, rel_posix, dir_fd=current_fd)
@@ -368,7 +387,14 @@ def _scan_dir_posix_fd(
                 continue
             files_scanned += 1
             _scan_file_content(
-                content, rel_posix, file_name, secret_scanner, sast_engine, findings
+                content,
+                rel_posix,
+                file_name,
+                secret_scanner,
+                sast_engine,
+                supply_chain_scanner,
+                findings,
+                pinned_packages=pinned_packages,
             )
 
     try:
@@ -383,6 +409,8 @@ def _scan_dir_fallback(
     exclude_patterns: Sequence[str],
     secret_scanner: SecretScanner,
     sast_engine: SASTEngine,
+    supply_chain_scanner: SupplyChainScanner,
+    pinned_packages: list[PinnedPackage] | None = None,
 ) -> tuple[int, list[RawFinding]]:
     root_real = os.path.realpath(target_dir)
     findings: list[RawFinding] = []
@@ -409,11 +437,11 @@ def _scan_dir_fallback(
 
         for file_name in sorted(filenames):
             file_path = current_path / file_name
+            rel_posix = file_path.relative_to(target_dir).as_posix()
             if _is_reparse_point_or_symlink(file_path) or not _is_eligible_file(
-                file_name, file_path.suffix
+                file_name, file_path.suffix, rel_posix
             ):
                 continue
-            rel_posix = file_path.relative_to(target_dir).as_posix()
             if exclude_patterns and _is_excluded(rel_posix, file_name, exclude_patterns):
                 continue
             resolved_file = _resolve_contained_file(file_path, root_real)
@@ -424,46 +452,89 @@ def _scan_dir_fallback(
                 continue
             files_scanned += 1
             _scan_file_content(
-                content, rel_posix, file_name, secret_scanner, sast_engine, findings
+                content,
+                rel_posix,
+                file_name,
+                secret_scanner,
+                sast_engine,
+                supply_chain_scanner,
+                findings,
+                pinned_packages=pinned_packages,
             )
 
     return files_scanned, findings
+
+
+def _run_osv_sync(packages: Sequence[PinnedPackage]) -> list[RawFinding]:
+    """Executa consulta OSV assíncrona mesmo quando já existe event loop ativo (RT-14d)."""
+    from secsentinel.scanners.supply_chain.osv_client import query_osv_vulnerabilities
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(query_osv_vulnerabilities(packages))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, query_osv_vulnerabilities(packages)).result()
 
 
 def scan_directory(
     target_dir: Path,
     exclude_patterns: Sequence[str] = (),
     ignore_file: Path | None = None,
+    check_osv: bool = False,
+    max_baseline_days: int | None = None,
 ) -> LocalScanResult:
     """
-    Executa varredura offline (Secrets + SAST Python AST) em um diretório local,
-    sem seguir symlinks/reparse points e sem depender de banco, Redis ou settings HTTP.
+    Executa varredura offline (Secrets + SAST Python AST + Supply Chain/SCA) em um
+    diretório local, sem seguir symlinks/reparse points e sem depender de banco, Redis ou
+    settings HTTP. O enriquecimento online via OSV é estritamente opt-in (`check_osv=True`).
     """
     if not target_dir.exists() or not target_dir.is_dir():
         raise ValueError(f"Diretório inválido ou inexistente: {target_dir}")
+    if max_baseline_days is not None:
+        validate_days_bound(max_baseline_days, "--max-baseline-days")
 
     secret_scanner = SecretScanner()
     sast_engine = SASTEngine()
+    supply_chain_scanner = SupplyChainScanner()
+    pinned_packages: list[PinnedPackage] | None = [] if check_osv else None
 
     if _POSIX_DIR_FD_SUPPORTED:
         files_scanned, findings = _scan_dir_posix_fd(
-            target_dir, exclude_patterns, secret_scanner, sast_engine
+            target_dir,
+            exclude_patterns,
+            secret_scanner,
+            sast_engine,
+            supply_chain_scanner,
+            pinned_packages=pinned_packages,
         )
     else:
         files_scanned, findings = _scan_dir_fallback(
-            target_dir, exclude_patterns, secret_scanner, sast_engine
+            target_dir,
+            exclude_patterns,
+            secret_scanner,
+            sast_engine,
+            supply_chain_scanner,
+            pinned_packages=pinned_packages,
         )
+
+    if check_osv and pinned_packages:
+        findings.extend(_run_osv_sync(pinned_packages))
 
     suppressed_count = 0
     long_lived_baseline_count = 0
     if ignore_file is not None:
-        baseline_entries = load_baseline(ignore_file)
+        baseline_entries = load_baseline(ignore_file, max_ttl_days=max_baseline_days)
         long_lived_baseline_count = count_long_lived_entries(baseline_entries)
         findings, suppressed_count = apply_baseline_with_stats(findings, baseline_entries)
     else:
         default_baseline = target_dir / DEFAULT_BASELINE_FILENAME
         if os.path.lexists(default_baseline):
-            baseline_entries = load_baseline(default_baseline, contained_in=target_dir)
+            baseline_entries = load_baseline(
+                default_baseline,
+                contained_in=target_dir,
+                max_ttl_days=max_baseline_days,
+            )
             long_lived_baseline_count = count_long_lived_entries(baseline_entries)
             findings, suppressed_count = apply_baseline_with_stats(findings, baseline_entries)
 
@@ -547,6 +618,8 @@ def format_scan_json(result: LocalScanResult) -> str:
         "total_findings": result.assessment.total_findings,
         "severity_breakdown": result.assessment.severity_breakdown,
         "category_breakdown": result.assessment.category_breakdown,
+        "suppressed_count": result.suppressed_count,
+        "long_lived_baseline_count": result.long_lived_baseline_count,
         "findings": [
             {
                 "category": finding.category.value,
