@@ -1,8 +1,15 @@
+import math
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import PostgresDsn, SecretStr, ValidationInfo, computed_field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from secsentinel.ai.models import AI_MAX_TIMEOUT_SECONDS, MODEL_NAME_RE
+from secsentinel.scanners.network import parse_http_target
+
+_OLLAMA_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 class Settings(BaseSettings):
@@ -39,6 +46,66 @@ class Settings(BaseSettings):
     THREAT_INTEL_SYNC_ENABLED: bool = True
     THREAT_INTEL_SYNC_INTERVAL_HOURS: int = 12
     THREAT_INTEL_MAX_AGE_HOURS: int = 48
+
+    SECSENTINEL_AI_ENABLED: bool = False
+    SECSENTINEL_AI_DEFAULT_PROVIDER: Literal[
+        "ollama", "gemini", "openai", "openai_compatible"
+    ] = "ollama"
+    SECSENTINEL_AI_DEFAULT_MODEL: str = ""
+    SECSENTINEL_AI_API_KEY: SecretStr | None = None
+    SECSENTINEL_OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
+    SECSENTINEL_AI_ALLOWED_HOSTS: str = ""
+    SECSENTINEL_AI_TIMEOUT_SECONDS: float = 25.0
+
+    @field_validator("SECSENTINEL_AI_DEFAULT_MODEL")
+    @classmethod
+    def validate_ai_default_model(cls, v: str) -> str:
+        """Valida o nome de modelo padrão quando configurado."""
+        stripped = v.strip()
+        if not stripped:
+            return ""
+        if ".." in stripped or MODEL_NAME_RE.fullmatch(stripped) is None:
+            raise ValueError("SECSENTINEL_AI_DEFAULT_MODEL contém formato inválido.")
+        return stripped
+
+    @field_validator("SECSENTINEL_OLLAMA_BASE_URL")
+    @classmethod
+    def validate_ollama_base_url(cls, v: str) -> str:
+        """Restringe Ollama exclusivamente a endereços de loopback sem query/fragment/subpath."""
+        stripped = v.strip()
+        if not stripped:
+            return ""
+        try:
+            _scheme, canonical_host, _port = parse_http_target(stripped)
+            parsed = urlsplit(stripped)
+        except (ValueError, UnicodeError) as exc:
+            raise ValueError("SECSENTINEL_OLLAMA_BASE_URL inválida.") from exc
+        if canonical_host not in _OLLAMA_LOOPBACK_HOSTS:
+            raise ValueError(
+                "SECSENTINEL_OLLAMA_BASE_URL deve apontar exclusivamente para loopback "
+                "(127.0.0.1, localhost ou ::1)."
+            )
+        if parsed.query or parsed.fragment or parsed.path.rstrip("/"):
+            raise ValueError(
+                "SECSENTINEL_OLLAMA_BASE_URL não pode conter subcaminho, query ou fragment."
+            )
+        return stripped.rstrip("/")
+
+    @field_validator("SECSENTINEL_AI_TIMEOUT_SECONDS")
+    @classmethod
+    def validate_ai_timeout_seconds(cls, v: float) -> float:
+        """Garante timeout finito de IA entre 1.0 e 60.0 segundos."""
+        if (
+            isinstance(v, bool)
+            or not isinstance(v, (int, float))
+            or not math.isfinite(float(v))
+            or not (1.0 <= float(v) <= AI_MAX_TIMEOUT_SECONDS)
+        ):
+            raise ValueError(
+                "SECSENTINEL_AI_TIMEOUT_SECONDS deve estar entre 1.0 e "
+                f"{AI_MAX_TIMEOUT_SECONDS:.1f}."
+            )
+        return float(v)
 
     @field_validator("SECSENTINEL_INTEL_DIR")
     @classmethod
