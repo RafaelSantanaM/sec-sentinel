@@ -8,7 +8,7 @@ from secsentinel.intel.enricher import enrich_findings_with_intel
 from secsentinel.intel.store import load_snapshot_safe
 from secsentinel.models.scan import Scan, ScanType
 from secsentinel.models.user import User, UserRole
-from secsentinel.repositories.scan_repo import ScanRepository
+from secsentinel.repositories.scan_repo import ScanRepository, parse_cve_ids
 from secsentinel.scanners.base import RawFinding
 from secsentinel.scanners.dast.engine import APIProber, SSRFResolutionError
 from secsentinel.scanners.sast.engine import SASTEngine
@@ -149,15 +149,18 @@ class ScanService:
                 dast_findings = await prober.probe_endpoint(scan.target)
                 all_findings.extend(dast_findings)
 
+            intel_sha256: str | None = None
             snapshot = load_snapshot_safe(self._intel_dir)
             if snapshot is not None:
                 all_findings = enrich_findings_with_intel(all_findings, snapshot)
+                intel_sha256 = snapshot.metadata.sha256
 
             assessment = calculate_risk_assessment(all_findings)
             return await self._scan_repo.complete_scan_with_findings(
                 scan=scan,
                 raw_findings=all_findings,
                 risk_score=assessment.risk_score,
+                intel_sha256=intel_sha256,
             )
         except Exception as exc:
             logger.exception("Erro ao executar pipeline do Scan ID=%s", scan_id, exc_info=exc)
@@ -203,6 +206,10 @@ class ScanService:
                 line_number=f.line_number,
                 cwe_id=f.cwe_id,
                 owasp_category=f.owasp_category,
+                in_cisa_kev=f.in_cisa_kev is True,
+                epss_score=f.epss_score,
+                cve_ids=parse_cve_ids(f.cve_ids),
+                cvss_vector=f.cvss_vector,
             )
             for f in scan.findings
         ]
