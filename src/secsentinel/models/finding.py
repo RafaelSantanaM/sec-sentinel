@@ -2,7 +2,8 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import Enum, Float, ForeignKey, Integer, String, Text
+import sqlalchemy as sa
+from sqlalchemy import Boolean, Enum, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from secsentinel.db.base import Base, UUIDAuditMixin
@@ -61,5 +62,14 @@ class Finding(UUIDAuditMixin, Base):
     cwe_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     owasp_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
     remediation: Mapped[str] = mapped_column(Text, nullable=False)
+    in_cisa_kev: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=sa.false(),
+        nullable=False,
+    )
+    epss_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cve_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cvss_vector: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
     scan: Mapped["Scan"] = relationship("Scan", back_populates="findings")
