@@ -114,9 +114,15 @@ flowchart LR
 
 ---
 
-## 💻 CLI Offline (`scan-dir`, `probe-url`, `sync-intel` e `intel-status`)
+## 💻 CLI Offline (`scan-dir`, `probe-url`, `submit`, `sync-intel` e `intel-status`)
 
-O módulo `secsentinel.scanners.local_scanner` e os subcomandos `scan-dir`, `probe-url` e `intel-status` em `secsentinel.cli` executam auditoria local (**Secrets + SAST Python AST + Supply Chain/SCA**), sondagem ativa Mini-DAST e inspeção de snapshot CISA KEV/EPSS sem exigir `.env`, `JWT_SECRET_KEY`, PostgreSQL ou Redis. O subcomando explícito `sync-intel` baixa e verifica os feeds oficiais (`www.cisa.gov` e `api.first.org`) gravando um snapshot atômico com integridade SHA-256. A travessia não segue symlinks (`followlinks=False`), valida contenção no diretório alvo, ignora arquivos binários, aplica limite de **512 KB** por arquivo e suporta baseline auditável `.secsentinel-ignore.json` (*fail-closed*, lookup `O(F + E)` e política opcional `--max-baseline-days`).
+O módulo `secsentinel.scanners.local_scanner`, o pacote `secsentinel.submissions` e os subcomandos `scan-dir`, `probe-url`, `submit` e `intel-status` em `secsentinel.cli` executam auditoria local (**Secrets + SAST Python AST + Supply Chain/SCA**), análise segura em memória de arquivos/`.zip`/`.tar`/`.tar.gz` com digest SHA-256, sondagem ativa Mini-DAST e inspeção de snapshot CISA KEV/EPSS sem exigir `.env`, `JWT_SECRET_KEY`, PostgreSQL ou Redis. O subcomando explícito `sync-intel` baixa e verifica os feeds oficiais (`www.cisa.gov` e `api.first.org`) gravando um snapshot atômico com integridade SHA-256. A travessia não segue symlinks (`followlinks=False`), valida contenção no diretório alvo, ignora arquivos binários, aplica limite de **512 KB** por arquivo e suporta baseline auditável `.secsentinel-ignore.json` (*fail-closed*, lookup `O(F + E)` e política opcional `--max-baseline-days`).
+
+### Endpoints de Submissão (`/api/v1/submissions/*`)
+- `POST /api/v1/submissions/file`: recebe stream binário bruto (`application/octet-stream` + header opcional `X-Filename`, sem `python-multipart`, limite de `10 MiB`), extrai compactados exclusivamente em memória e deduplica por SHA-256/usuário/ruleset (`200` cache hit / `201` novo scan).
+- `POST /api/v1/submissions/url`: executa auditoria síncrona Mini-DAST com proteção Anti-SSRF e cache por hash canônico da URL.
+- `GET /api/v1/submissions/hash/{sha256}`: consulta resultado concluído por hash SHA-256 (64 hex) com isolamento BOLA.
+- Decisão arquitetural completa em [`docs/adr/0007-virustotal-submission-engine-and-safe-archives.md`](docs/adr/0007-virustotal-submission-engine-and-safe-archives.md).
 
 ```bash
 # Varredura legível no terminal (retorna exit code 1 se veredito == BLOCK)

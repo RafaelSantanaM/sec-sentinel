@@ -12,6 +12,7 @@ from secsentinel.scanners.network import (
     parse_http_target,
     parse_ip_literal,
 )
+from secsentinel.scanners.sanitize import safe_json_loads
 from secsentinel.services.risk_engine import PriorityTier, SecurityVerdict
 
 __all__ = [
@@ -40,6 +41,24 @@ class FindingRead(BaseModel):
     cwe_id: str | None = None
     owasp_category: str | None = None
     remediation: str
+    in_cisa_kev: bool = False
+    epss_score: float | None = None
+    cve_ids: list[str] = Field(default_factory=list)
+    cvss_vector: str | None = None
+
+    @field_validator("cve_ids", mode="before")
+    @classmethod
+    def coerce_cve_ids(cls, value: object) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            parsed = safe_json_loads(value)
+            if not isinstance(parsed, list):
+                return []
+            return [item for item in parsed if isinstance(item, str) and item]
+        if isinstance(value, (list, tuple)):
+            return [item for item in value if isinstance(item, str) and item]
+        return []
 
 
 class ScanCreate(BaseModel):

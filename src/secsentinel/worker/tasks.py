@@ -15,7 +15,7 @@ from secsentinel.intel.feeds import (
     sync_threat_intel,
 )
 from secsentinel.intel.store import ThreatIntelStoreError
-from secsentinel.repositories.scan_repo import ScanRepository
+from secsentinel.repositories.scan_repo import ScanRepository, parse_cve_ids
 from secsentinel.scanners.base import RawFinding
 from secsentinel.scanners.sanitize import sanitize_terminal_text
 from secsentinel.services.risk_engine import calculate_risk_assessment
@@ -82,6 +82,10 @@ async def _run_scan_pipeline_async(
             line_number=f.line_number,
             cwe_id=f.cwe_id,
             owasp_category=f.owasp_category,
+            in_cisa_kev=f.in_cisa_kev is True,
+            epss_score=f.epss_score,
+            cve_ids=parse_cve_ids(f.cve_ids),
+            cvss_vector=f.cvss_vector,
         )
         for f in scan.findings
     ]

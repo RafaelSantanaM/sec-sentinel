@@ -250,7 +250,13 @@ def test_celery_worker_task_executes_pr_audit_and_returns_assessment(
         scan: Scan,
         raw_findings: Sequence[RawFinding],
         risk_score: float,
+        *,
+        intel_sha256: str | None = None,
+        files_scanned: int | None = None,
+        files_skipped: int | None = None,
+        size_bytes: int | None = None,
     ) -> Scan:
+        _ = (intel_sha256, files_scanned, files_skipped, size_bytes)
         scan.status = ScanStatus.COMPLETED
         observed_statuses.append(scan.status)
         scan.risk_score = risk_score

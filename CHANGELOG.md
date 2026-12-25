@@ -8,6 +8,24 @@ O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e
 ## [Unreleased]
 
 ### Adicionado
+- **Portal "VirusTotal" Submission Engine (API + CLI) — Onda 7:**
+  - Novo pacote de domínio puro `src/secsentinel/submissions/` (`__init__.py`, `archive.py`,
+    `engine.py`) com detecção por *magic bytes*, zero escrita em disco (`io.BytesIO` + chunks
+    de `64 KiB`), limites anti-bomba (`10 MiB` upload, `50 MiB` extraído, `512 KiB`/arquivo,
+    `1.000` membros, razão `50:1`), bloqueio de Zip-Slip/symlinks/hardlinks/FIFOs/dispositivos/
+    duplicatas/ZIP criptografado e descarte seguro de compactados aninhados.
+  - Helpers compartilhados `is_eligible_artifact_file()` e `decode_text_bytes()` expostos em
+    `scanners/local_scanner.py` sem alterar o comportamento do `scan-dir`.
+  - Migração Alembic `f8a2b3c4d5e6_add_artifact_submission_fields.py` adicionando
+    `ScanType.ARTIFACT_AUDIT`, colunas nulas `artifact_sha256` (indexada), `artifact_kind` e
+    `ruleset_version` em `scans`, com `downgrade()` *fail-closed* online e PostgreSQL `--sql`.
+  - Endpoints `/api/v1/submissions/file` (streaming `application/octet-stream` + `X-Filename`,
+    sem `python-multipart`), `/api/v1/submissions/url` (Anti-SSRF + `dast_prober` injetável) e
+    `/api/v1/submissions/hash/{sha256}` com deduplicação SHA-256 isolada por usuário (BOLA) e
+    `ruleset_version`.
+  - Novo subcomando CLI `submit` (arquivos/compactados locais offline e URLs HTTP/HTTPS).
+  - ADR `docs/adr/0007-virustotal-submission-engine-and-safe-archives.md` e suíte
+    `tests/unit/test_submissions.py`.
 - **Threat Intelligence Auto-Sync Oficial (CISA KEV & FIRST EPSS) — Onda 6:**
   - Novo pacote de domínio puro `src/secsentinel/intel/` (`__init__.py`, `store.py`, `feeds.py`,
     `enricher.py`), com `store.py` e `enricher.py` em stdlib pura e importação *lazy* de

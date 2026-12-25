@@ -2,7 +2,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import Enum, Float, ForeignKey, String, Text
+from sqlalchemy import Enum, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from secsentinel.db.base import Base, UUIDAuditMixin
@@ -17,6 +17,7 @@ class ScanType(StrEnum):
     PR_AUDIT = "pr_audit"  # Executa Secret Scanner + SAST no código/PR
     API_AUDIT = "api_audit"  # Executa API Prober (Mini-DAST) no endpoint
     FULL_AUDIT = "full_audit"  # Executa todos os motores aplicáveis
+    ARTIFACT_AUDIT = "artifact_audit"  # Executa análise em memória de arquivo/ZIP/TAR
 
 
 class ScanStatus(StrEnum):
@@ -60,6 +61,40 @@ class Scan(UUIDAuditMixin, Base):
     )
     error_message: Mapped[str | None] = mapped_column(
         Text,
+        nullable=True,
+    )
+    artifact_sha256: Mapped[str | None] = mapped_column(
+        String(64),
+        index=True,
+        nullable=True,
+    )
+    artifact_kind: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+    )
+    ruleset_version: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+    dedup_key: Mapped[str | None] = mapped_column(
+        String(64),
+        index=True,
+        nullable=True,
+    )
+    intel_sha256: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+    files_scanned: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+    files_skipped: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+    size_bytes: Mapped[int | None] = mapped_column(
+        Integer,
         nullable=True,
     )
 
