@@ -5,6 +5,7 @@ import asyncio
 import getpass
 import json
 import math
+import os
 import re
 import sys
 from collections.abc import Sequence
@@ -18,12 +19,18 @@ from secsentinel.scanners.local_scanner import (
     scan_directory,
 )
 from secsentinel.scanners.sanitize import sanitize_terminal_text
-from secsentinel.services.risk_engine import SecurityVerdict, calculate_risk_assessment
+from secsentinel.services.risk_engine import (
+    RiskAssessment,
+    SecurityVerdict,
+    calculate_risk_assessment,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+    from secsentinel.ai.models import AIAnalysisResult, AIProviderKind
     from secsentinel.models.user import User
+    from secsentinel.scanners.base import RawFinding
 
 # Mantido no escopo do módulo (lazy) para compatibilidade com monkeypatch em testes
 AsyncSessionLocal: async_sessionmaker[AsyncSession] | None = None
@@ -78,6 +85,165 @@ def _should_fail(verdict: SecurityVerdict, fail_on: str) -> bool:
     if fail_on == "warn":
         return verdict in (SecurityVerdict.WARN, SecurityVerdict.BLOCK)
     return False
+
+
+def _add_ai_cli_flags(subparser: argparse.ArgumentParser) -> None:
+    """Adiciona flags opt-in do copiloto de IA (chave lida apenas de variáveis de ambiente)."""
+    subparser.add_argument(
+        "--ai-provider",
+        choices=["ollama", "gemini", "openai", "openai_compatible"],
+        default=None,
+        help="Provedor opt-in para triagem consultiva de IA (chaves somente via env vars).",
+    )
+    subparser.add_argument(
+        "--ai-model",
+        default=None,
+        help="Modelo opcional do provedor de IA selecionado.",
+    )
+    subparser.add_argument(
+        "--ai-base-url",
+        default=None,
+        help="Base URL opcional (loopback para ollama; HTTPS permitido para openai_compatible).",
+    )
+    subparser.add_argument(
+        "--ai-timeout",
+        type=float,
+        default=25.0,
+        help="Timeout da chamada de IA em segundos (1.0 a 60.0, padrão: 25.0).",
+    )
+    subparser.add_argument(
+        "--ai-strict",
+        action="store_true",
+        default=False,
+        help="Encerra com código 1 caso a chamada opcional de IA falhe.",
+    )
+
+
+def _resolve_cli_ai_api_key(provider: AIProviderKind) -> tuple[str | None, str | None]:
+    if provider.value == "ollama":
+        return None, None
+    if provider.value == "gemini":
+        primary = os.environ.get("SECSENTINEL_AI_API_KEY", "").strip()
+        if primary:
+            return primary, "SECSENTINEL_AI_API_KEY"
+        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        return (gemini_key, "GEMINI_API_KEY") if gemini_key else (None, None)
+    if provider.value == "openai":
+        primary = os.environ.get("SECSENTINEL_AI_API_KEY", "").strip()
+        if primary:
+            return primary, "SECSENTINEL_AI_API_KEY"
+        openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        return (openai_key, "OPENAI_API_KEY") if openai_key else (None, None)
+    if provider.value == "openai_compatible":
+        compat_key = os.environ.get("OPENAI_COMPATIBLE_API_KEY", "").strip()
+        if compat_key:
+            return compat_key, "OPENAI_COMPATIBLE_API_KEY"
+        primary = os.environ.get("SECSENTINEL_AI_API_KEY", "").strip()
+        if primary:
+            return primary, "SECSENTINEL_AI_API_KEY"
+        return None, None
+    return None, None
+
+
+def _run_optional_ai_analysis(
+    args: argparse.Namespace,
+    *,
+    findings: Sequence[RawFinding],
+    target: str,
+    assessment: RiskAssessment,
+) -> tuple[AIAnalysisResult | None, bool]:
+    """
+    Executa análise consultiva de IA somente quando `--ai-provider` for informado.
+    Retorna `(ai_result, ok)`; nunca altera achados, score, veredito ou exit code determinístico.
+    """
+    if args.ai_provider is None:
+        return None, True
+
+    ai_timeout = float(args.ai_timeout)
+    if not math.isfinite(ai_timeout) or not (1.0 <= ai_timeout <= 60.0):
+        sys.stderr.write("Erro: --ai-timeout deve estar entre 1.0 e 60.0 segundos.\n")
+        return None, False
+
+    from secsentinel.ai.models import (
+        DEFAULT_MODELS,
+        AIConfig,
+        AIConfigurationError,
+        AIProviderError,
+        AIProviderKind,
+    )
+
+    try:
+        from secsentinel.ai.providers import analyze_findings_with_ai
+    except ImportError:
+        sys.stderr.write(
+            "Erro: dependência de rede ('httpx') indisponível para análise de IA.\n"
+        )
+        return None, False
+
+    provider = AIProviderKind(str(args.ai_provider))
+    model = str(args.ai_model).strip() if args.ai_model else DEFAULT_MODELS[provider]
+    api_key, key_source = _resolve_cli_ai_api_key(provider)
+    allowed_raw = os.environ.get("SECSENTINEL_AI_ALLOWED_HOSTS", "")
+    allowed_hosts = frozenset(
+        part.strip().rstrip(".").lower() for part in allowed_raw.split(",") if part.strip()
+    )
+
+    if (
+        provider == AIProviderKind.OPENAI_COMPATIBLE
+        and key_source == "SECSENTINEL_AI_API_KEY"
+        and not allowed_hosts
+    ):
+        sys.stderr.write(
+            "Erro na análise de IA: SECSENTINEL_AI_ALLOWED_HOSTS é obrigatório ao usar "
+            "SECSENTINEL_AI_API_KEY com openai_compatible.\n"
+        )
+        return None, False
+
+    base_url: str | None
+    if args.ai_base_url is not None:
+        base_url = str(args.ai_base_url).strip()
+    elif provider == AIProviderKind.OLLAMA:
+        env_ollama = os.environ.get("SECSENTINEL_OLLAMA_BASE_URL", "").strip()
+        base_url = env_ollama or None
+    else:
+        base_url = None
+
+    try:
+        config = AIConfig(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            timeout_seconds=ai_timeout,
+            allow_custom_base_url=(
+                provider == AIProviderKind.OPENAI_COMPATIBLE and args.ai_base_url is not None
+            ),
+            allowed_hosts=allowed_hosts,
+        )
+        ai_result = asyncio.run(
+            analyze_findings_with_ai(
+                findings,
+                config=config,
+                target=target,
+                assessment=assessment,
+            )
+        )
+    except (AIConfigurationError, AIProviderError) as exc:
+        safe_err = sanitize_terminal_text(str(exc), max_len=240, single_line=True)
+        sys.stderr.write(f"Erro na análise de IA: {safe_err}\n")
+        return None, False
+
+    return ai_result, True
+
+
+def _append_ai_output(base_output: str, ai_result: AIAnalysisResult, output_format: str) -> str:
+    from secsentinel.ai.prompt import ai_analysis_to_dict, format_ai_analysis_text
+
+    if output_format == "json":
+        payload = json.loads(base_output)
+        payload["ai_analysis"] = ai_analysis_to_dict(ai_result)
+        return json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False)
+    return f"{base_output}\n{format_ai_analysis_text(ai_result)}"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -155,6 +321,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Desabilita o enriquecimento offline via snapshot de threat intelligence.",
     )
+    _add_ai_cli_flags(scan_dir_parser)
 
     sync_intel_parser = subparsers.add_parser(
         "sync-intel",
@@ -311,6 +478,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Desabilita sondas de descoberta ao analisar URLs.",
     )
+    _add_ai_cli_flags(submit_parser)
     return parser
 
 
@@ -634,8 +802,19 @@ def _run_submit(args: argparse.Namespace) -> int:
         if args.format == "json"
         else format_submission_text(result, cache_hit=False)
     )
+    ai_result, ai_ok = _run_optional_ai_analysis(
+        args,
+        findings=result.findings,
+        target=result.artifact_name,
+        assessment=result.assessment,
+    )
+    if ai_result is not None:
+        output = _append_ai_output(output, ai_result, args.format)
     sys.stdout.write(f"{output}\n")
-    return 1 if _should_fail(result.assessment.verdict, args.fail_on) else 0
+    deterministic_exit = 1 if _should_fail(result.assessment.verdict, args.fail_on) else 0
+    if not ai_ok and bool(getattr(args, "ai_strict", False)):
+        return 1
+    return deterministic_exit
 
 
 def _run_command(args: argparse.Namespace) -> int:
@@ -727,8 +906,19 @@ def _run_command(args: argparse.Namespace) -> int:
                 "com validade superior a 365 dias.\n"
             )
         output = format_scan_json(result) if args.format == "json" else format_scan_text(result)
+        ai_result, ai_ok = _run_optional_ai_analysis(
+            args,
+            findings=result.findings,
+            target=result.target,
+            assessment=result.assessment,
+        )
+        if ai_result is not None:
+            output = _append_ai_output(output, ai_result, args.format)
         sys.stdout.write(f"{output}\n")
-        return 1 if _should_fail(result.assessment.verdict, args.fail_on) else 0
+        deterministic_exit = 1 if _should_fail(result.assessment.verdict, args.fail_on) else 0
+        if not ai_ok and bool(getattr(args, "ai_strict", False)):
+            return 1
+        return deterministic_exit
 
     if args.command == "probe-url":
         return _run_probe_url(args)
