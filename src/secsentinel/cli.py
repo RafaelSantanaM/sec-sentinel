@@ -5,6 +5,7 @@ import asyncio
 import getpass
 import json
 import math
+import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -256,6 +257,60 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Desabilita sondas de descoberta (/openapi.json, /swagger.json, /docs, /graphql).",
     )
+
+    submit_parser = subparsers.add_parser(
+        "submit",
+        help=(
+            "Submete arquivo, ZIP/TAR/TAR.GZ (offline, em memória) ou URL HTTP/HTTPS "
+            "ao motor unificado com digest SHA-256."
+        ),
+    )
+    submit_parser.add_argument(
+        "target",
+        help="Caminho de arquivo/compactado local ou URL http:// / https://.",
+    )
+    submit_parser.add_argument(
+        "--format",
+        choices=["text", "json"],
+        default="text",
+        help="Formato de saída do relatório (padrão: text).",
+    )
+    submit_parser.add_argument(
+        "--fail-on",
+        choices=["block", "warn", "none"],
+        default="block",
+        help="Limiar de veredito para encerrar com código 1 (padrão: block).",
+    )
+    submit_parser.add_argument(
+        "--check-osv",
+        action="store_true",
+        default=False,
+        help="Habilita enriquecimento online opt-in de dependências fixadas via api.osv.dev.",
+    )
+    submit_parser.add_argument(
+        "--intel-dir",
+        type=_parse_intel_dir,
+        default=None,
+        help="Diretório local contendo o snapshot de threat intelligence (CISA KEV / EPSS).",
+    )
+    submit_parser.add_argument(
+        "--no-intel",
+        action="store_true",
+        default=False,
+        help="Desabilita o enriquecimento offline via snapshot de threat intelligence.",
+    )
+    submit_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=5.0,
+        help="Timeout de requisição para URL em segundos (0.5 a 30.0, padrão: 5.0).",
+    )
+    submit_parser.add_argument(
+        "--no-discovery",
+        action="store_true",
+        default=False,
+        help="Desabilita sondas de descoberta ao analisar URLs.",
+    )
     return parser
 
 
@@ -471,6 +526,118 @@ def _run_probe_url(args: argparse.Namespace) -> int:
     return 1 if _should_fail(result.assessment.verdict, args.fail_on) else 0
 
 
+def _run_submit(args: argparse.Namespace) -> int:
+    from secsentinel.submissions.archive import ArtifactValidationError
+    from secsentinel.submissions.engine import (
+        format_submission_json,
+        format_submission_text,
+        scan_local_path_as_artifact,
+    )
+
+    raw_target = str(args.target).strip()
+    if not raw_target:
+        sys.stderr.write("Erro: alvo de submissão vazio.\n")
+        return 1
+    if "\x00" in raw_target:
+        sys.stderr.write("Erro: alvo de submissão contém byte nulo inválido.\n")
+        return 1
+
+    has_scheme = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", raw_target) is not None
+    if has_scheme and not raw_target.lower().startswith(("http://", "https://")):
+        sys.stderr.write(
+            "Erro de segurança: SSRF BLOCKED: Apenas esquemas http:// e https:// são permitidos.\n"
+        )
+        return 1
+
+    use_intel = not bool(args.no_intel)
+    if raw_target.lower().startswith(("http://", "https://")):
+        timeout = float(args.timeout)
+        if not math.isfinite(timeout) or not (0.5 <= timeout <= 30.0):
+            sys.stderr.write("Erro: --timeout deve estar entre 0.5 e 30.0 segundos.\n")
+            return 1
+
+        import httpx
+
+        from secsentinel.scanners.dast.engine import SSRFResolutionError
+        from secsentinel.submissions.engine import scan_url_submission
+
+        try:
+            result = asyncio.run(
+                scan_url_submission(
+                    raw_target,
+                    timeout_seconds=timeout,
+                    probe_discovery=not bool(args.no_discovery),
+                    intel_dir=args.intel_dir,
+                    use_intel=use_intel,
+                )
+            )
+        except SSRFResolutionError:
+            sys.stderr.write(
+                "Erro de segurança: SSRF BLOCKED: "
+                "O destino resolve para um endereço não permitido.\n"
+            )
+            return 1
+        except ValueError as exc:
+            if "SSRF" in str(exc).upper():
+                sys.stderr.write(
+                    "Erro de segurança: SSRF BLOCKED: "
+                    "O destino resolve para um endereço não permitido.\n"
+                )
+            else:
+                safe_msg = sanitize_terminal_text(str(exc), max_len=240, single_line=True)
+                sys.stderr.write(f"Erro de segurança: {safe_msg}\n")
+            return 1
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeError, OSError):
+            sys.stderr.write(
+                "Erro ao conectar ao endpoint alvo (falha de rede, TLS ou timeout).\n"
+            )
+            return 1
+    else:
+        if args.check_osv:
+            try:
+                from secsentinel.scanners.supply_chain.osv_client import OSVQueryError
+            except ImportError:
+                sys.stderr.write(
+                    "Erro: dependência opcional de rede ('httpx') indisponível para --check-osv.\n"
+                )
+                return 1
+            try:
+                result = scan_local_path_as_artifact(
+                    Path(raw_target),
+                    intel_dir=args.intel_dir,
+                    use_intel=use_intel,
+                    check_osv=True,
+                )
+            except ArtifactValidationError as exc:
+                safe_err = sanitize_terminal_text(str(exc), max_len=240, single_line=True)
+                sys.stderr.write(f"Erro ao validar artefato: {safe_err}\n")
+                return 1
+            except OSVQueryError as exc:
+                safe_osv = sanitize_terminal_text(str(exc), max_len=240, single_line=True)
+                sys.stderr.write(f"Erro ao consultar OSV: {safe_osv}\n")
+                return 1
+        else:
+            try:
+                result = scan_local_path_as_artifact(
+                    Path(raw_target),
+                    intel_dir=args.intel_dir,
+                    use_intel=use_intel,
+                    check_osv=False,
+                )
+            except ArtifactValidationError as exc:
+                safe_err = sanitize_terminal_text(str(exc), max_len=240, single_line=True)
+                sys.stderr.write(f"Erro ao validar artefato: {safe_err}\n")
+                return 1
+
+    output = (
+        format_submission_json(result, cache_hit=False)
+        if args.format == "json"
+        else format_submission_text(result, cache_hit=False)
+    )
+    sys.stdout.write(f"{output}\n")
+    return 1 if _should_fail(result.assessment.verdict, args.fail_on) else 0
+
+
 def _run_command(args: argparse.Namespace) -> int:
     if args.command == "create-admin":
         from pydantic import ValidationError
@@ -565,6 +732,9 @@ def _run_command(args: argparse.Namespace) -> int:
 
     if args.command == "probe-url":
         return _run_probe_url(args)
+
+    if args.command == "submit":
+        return _run_submit(args)
 
     if args.command == "sync-intel":
         return _run_sync_intel(args)
