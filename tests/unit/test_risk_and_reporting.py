@@ -138,7 +138,13 @@ async def test_end_to_end_full_audit_pipeline_and_executive_report_endpoint(
             scan: Scan,
             raw_findings: Sequence[RawFinding],
             risk_score: float,
+            *,
+            intel_sha256: str | None = None,
+            files_scanned: int | None = None,
+            files_skipped: int | None = None,
+            size_bytes: int | None = None,
         ) -> Scan:
+            _ = (intel_sha256, files_scanned, files_skipped, size_bytes)
             now = datetime.now(UTC)
             scan.status = ScanStatus.COMPLETED
             scan.risk_score = risk_score
@@ -156,6 +162,8 @@ async def test_end_to_end_full_audit_pipeline_and_executive_report_endpoint(
                     cwe_id=raw.cwe_id,
                     owasp_category=raw.owasp_category,
                     remediation=raw.remediation,
+                    in_cisa_kev=raw.in_cisa_kev is True,
+                    epss_score=raw.epss_score,
                     created_at=now,
                     updated_at=now,
                 )
