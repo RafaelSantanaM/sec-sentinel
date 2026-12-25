@@ -116,6 +116,11 @@ class LocalScanResult:
     long_lived_baseline_count: int = 0
 
 
+def is_eligible_artifact_file(file_name: str, suffix: str, rel_posix: str = "") -> bool:
+    """Indica se um arquivo é elegível para análise estática offline (reusado por submissions)."""
+    return _is_eligible_file(file_name, suffix, rel_posix)
+
+
 def _is_eligible_file(file_name: str, suffix: str, rel_posix: str = "") -> bool:
     name_lower = file_name.lower()
     if (
@@ -250,6 +255,11 @@ def _resolve_contained_file(file_path: Path, root_real: str) -> Path | None:
     except (OSError, ValueError):
         return None
     return Path(target_real)
+
+
+def decode_text_bytes(raw_bytes: bytes, rel_posix: str) -> str | None:
+    """Decodifica bytes limitados (UTF-8/UTF-16 com BOM) rejeitando binários com NUL."""
+    return _decode_bounded_bytes(raw_bytes, rel_posix)
 
 
 def _decode_bounded_bytes(raw_bytes: bytes, rel_posix: str) -> str | None:
