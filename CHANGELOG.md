@@ -5,9 +5,31 @@ Todas as mudanças relevantes do **SecSentinel** são documentadas neste arquivo
 O formato segue [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e
 [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-25
 
 ### Adicionado
+- **Camada de IA Plugável (Ollama Local + Gemini + OpenAI-compatible BYOK) — Onda 8:**
+  - Novo pacote de domínio puro `src/secsentinel/ai/` (`__init__.py`, `models.py`, `redactor.py`,
+    `prompt.py` em stdlib pura e `providers.py` exportado *lazy* usando apenas `httpx`, sem
+    novas dependências de runtime e sem migrações de banco).
+  - Redação integral de segredos (`redact_for_ai`) mascarando 100% de cada span detectado pelo
+    `SecretScanner` e blocos PEM completos ou truncados (`[REDACTED:SEC-PRIVKEY-001]`), além
+    de sanitização ANSI/controle/bidi preservando quebras de linha e heurísticas lineares de
+    prompt injection (`detect_prompt_injection_markers`).
+  - Construção de prompts defensivos (`UNTRUSTED_SCAN_DATA_{nonce}`), teto de `25` achados /
+    `8.000` chars de snippet / `24.000` chars totais e parsing JSON estrito (rejeita
+    `NaN`/`Infinity`, índices inválidos e `"critical"` em hipóteses; força
+    `source="ai_assisted"` e `advisory_only=True`).
+  - Adaptadores `OllamaProvider` (loopback-only), `GeminiProvider` (header `x-goog-api-key`,
+    nunca `?key=`) e `OpenAICompatibleProvider` (HTTPS + `Bearer` + Anti-SSRF + DNS pinning
+    via `_PinnedHostTransport` + allowlist `allowed_hosts`).
+  - Endpoint stateless `POST /api/v1/ai/analyze/{scan_id}` (opt-in via
+    `SECSENTINEL_AI_ENABLED`, rate limit `10/minute`, enforcement BOLA, BYOK via
+    `X-AI-Api-Key` sem persistência ou log, `release_connection()` antes da chamada HTTP).
+  - Flags opt-in `--ai-provider`, `--ai-model`, `--ai-base-url` e `--ai-timeout` em `scan-dir`
+    e `submit` (chave exclusivamente via env vars, sem alterar `verdict` ou `exit_code`).
+  - ADR `docs/adr/0008-pluggable-ai-copilot-owasp-llm-defenses.md` e suíte offline
+    `tests/unit/test_ai_copilot.py`.
 - **Portal "VirusTotal" Submission Engine (API + CLI) — Onda 7:**
   - Novo pacote de domínio puro `src/secsentinel/submissions/` (`__init__.py`, `archive.py`,
     `engine.py`) com detecção por *magic bytes*, zero escrita em disco (`io.BytesIO` + chunks

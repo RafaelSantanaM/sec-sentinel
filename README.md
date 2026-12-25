@@ -6,7 +6,7 @@
 [![SQLAlchemy 2.0](https://img.shields.io/badge/SQLAlchemy-2.0%20Async-D71F00)](https://www.sqlalchemy.org/)
 [![Docker & K8s Ready](https://img.shields.io/badge/Cloud%20Native-Docker%20%2B%20Kubernetes-2496ED?logo=kubernetes&logoColor=white)](k8s/)
 
-**SecSentinel** é uma plataforma assíncrona Open Source (`v0.2.0`, licença MIT) de automação de segurança (**AppSec / DevSecOps**) projetada para auditar Pull Requests, APIs REST e cadeias de suprimentos. Combina quatro motores independentes de análise (**Secret Scanning por Entropia de Shannon**, **SAST via Python AST**, **Mini-DAST API Prober** e **Supply Chain / SCA**) com o **RiskEngine v2 (CVSS v3.1 / v4.0 + EPSS + CISA KEV)** baseado no **Princípio do Elo Mais Fraco** para atuar como **Quality Gate automatizado (`PASS` / `WARN` / `BLOCK`)** em esteiras de CI/CD.
+**SecSentinel** é uma plataforma assíncrona Open Source (`v0.3.0`, licença MIT) de automação de segurança (**AppSec / DevSecOps**) projetada para auditar Pull Requests, APIs REST, artefatos compactados e cadeias de suprimentos. Combina quatro motores independentes de análise (**Secret Scanning por Entropia de Shannon**, **SAST via Python AST**, **Mini-DAST API Prober** e **Supply Chain / SCA**) com **Threat Intelligence oficial (CISA KEV & FIRST EPSS)**, o **Portal de Submissão por SHA-256**, o **RiskEngine v2 (CVSS v3.1 / v4.0 + EPSS + CISA KEV)** baseado no **Princípio do Elo Mais Fraco** e uma **Camada de IA Plugável opcional (advisory-only: Ollama local, Gemini e OpenAI-compatible BYOK)** para atuar como **Quality Gate automatizado (`PASS` / `WARN` / `BLOCK`)** em esteiras de CI/CD.
 
 ---
 
@@ -118,6 +118,11 @@ flowchart LR
 
 O módulo `secsentinel.scanners.local_scanner`, o pacote `secsentinel.submissions` e os subcomandos `scan-dir`, `probe-url`, `submit` e `intel-status` em `secsentinel.cli` executam auditoria local (**Secrets + SAST Python AST + Supply Chain/SCA**), análise segura em memória de arquivos/`.zip`/`.tar`/`.tar.gz` com digest SHA-256, sondagem ativa Mini-DAST e inspeção de snapshot CISA KEV/EPSS sem exigir `.env`, `JWT_SECRET_KEY`, PostgreSQL ou Redis. O subcomando explícito `sync-intel` baixa e verifica os feeds oficiais (`www.cisa.gov` e `api.first.org`) gravando um snapshot atômico com integridade SHA-256. A travessia não segue symlinks (`followlinks=False`), valida contenção no diretório alvo, ignora arquivos binários, aplica limite de **512 KB** por arquivo e suporta baseline auditável `.secsentinel-ignore.json` (*fail-closed*, lookup `O(F + E)` e política opcional `--max-baseline-days`).
 
+### Copiloto de IA Plugável (Opcional / Advisory-Only — `src/secsentinel/ai/`)
+- **Zero novas dependências e stateless:** utiliza apenas `httpx` para **Ollama** (restrito a loopback), **Gemini** (`x-goog-api-key`, nunca query string) e **OpenAI / OpenAI-compatible** (HTTPS + `Bearer` + allowlist + DNS pinning). Chaves BYOK (`X-AI-Api-Key` ou env vars) e respostas nunca são gravadas no banco ou em logs.
+- **Invariante anti-prompt injection e anti-downgrade:** todo segredo é 100% redigido antes do envio, dados não confiáveis são isolados em delimitadores com nonce criptográfico (`UNTRUSTED_SCAN_DATA_{nonce}`) e a IA **jamais** altera ou rebaixa `RawFinding`, `risk_score`, `verdict` ou `priority_tier`.
+- **CLI opt-in:** `scan-dir` e `submit` aceitam `--ai-provider`, `--ai-model`, `--ai-base-url` e `--ai-timeout` (chaves apenas via `SECSENTINEL_AI_API_KEY`, `GEMINI_API_KEY` ou `OPENAI_API_KEY`).
+
 ### Endpoints de Submissão (`/api/v1/submissions/*`)
 - `POST /api/v1/submissions/file`: recebe stream binário bruto (`application/octet-stream` + header opcional `X-Filename`, sem `python-multipart`, limite de `10 MiB`), extrai compactados exclusivamente em memória e deduplica por SHA-256/usuário/ruleset (`200` cache hit / `201` novo scan).
 - `POST /api/v1/submissions/url`: executa auditoria síncrona Mini-DAST com proteção Anti-SSRF e cache por hash canônico da URL.
@@ -145,6 +150,10 @@ python -m secsentinel.cli scan-dir . --intel-dir /var/lib/secsentinel/intel
 
 # Modo apenas relatório (sempre exit code 0 quando o diretório é válido)
 python -m secsentinel.cli scan-dir ./src --fail-on none
+
+# Varredura offline com triagem consultiva opcional (Ollama local ou BYOK via env var)
+python -m secsentinel.cli scan-dir . --ai-provider ollama --ai-model llama3.2
+GEMINI_API_KEY="<sua-chave>" python -m secsentinel.cli submit ./artefato.zip --ai-provider gemini --format json
 
 # Sondagem DAST offline com anti-SSRF e IP pinning (sem sondas de descoberta)
 python -m secsentinel.cli probe-url https://api.exemplo.com/v1/health --timeout 5 --no-discovery --format json
@@ -188,6 +197,8 @@ Embora a avaliação local seja feita com **Zero Friction via Docker Compose** (
   - [`0004-supply-chain-sca-and-fail-closed-env.md`](docs/adr/0004-supply-chain-sca-and-fail-closed-env.md)
   - [`0005-risk-engine-v2-k8s-netpol-and-oss-release.md`](docs/adr/0005-risk-engine-v2-k8s-netpol-and-oss-release.md)
   - [`0006-threat-intel-auto-sync-cisa-kev-epss.md`](docs/adr/0006-threat-intel-auto-sync-cisa-kev-epss.md)
+  - [`0007-virustotal-submission-engine-and-safe-archives.md`](docs/adr/0007-virustotal-submission-engine-and-safe-archives.md)
+  - [`0008-pluggable-ai-copilot-owasp-llm-defenses.md`](docs/adr/0008-pluggable-ai-copilot-owasp-llm-defenses.md)
 - **Comunidade & Governança:** [`LICENSE`](LICENSE) (MIT), [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md) e [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
@@ -207,5 +218,9 @@ Embora a avaliação local seja feita com **Zero Friction via Docker Compose** (
 | `POST` | `/api/v1/scans` | Enfileira uma auditoria assíncrona (`pr_audit`, `api_audit`, `full_audit`) | Autenticado (`202 Accepted`, Rate Limited `20/minute`) |
 | `GET` | `/api/v1/scans/{scan_id}` | Consulta o status e achados brutos do Scan | Autenticado + Anti-BOLA |
 | `GET` | `/api/v1/scans/{scan_id}/report` | Gera o **Relatório Executivo** com `risk_score` e veredito (`PASS`/`WARN`/`BLOCK`) | Autenticado + Anti-BOLA |
+| `POST` | `/api/v1/submissions/file` | Submissão streaming (`application/octet-stream`) de arquivo/compactado em memória com cache SHA-256 | Autenticado (`200`/`201`, Rate Limited `10/minute`) |
+| `POST` | `/api/v1/submissions/url` | Submissão síncrona Mini-DAST de URL com Anti-SSRF e cache SHA-256 | Autenticado (`200`/`201`, Rate Limited `10/minute`) |
+| `GET` | `/api/v1/submissions/hash/{sha256}` | Consulta resultado concluído por hash SHA-256 (64 hex) | Autenticado + Anti-BOLA |
+| `POST` | `/api/v1/ai/analyze/{scan_id}` | Triagem consultiva stateless de IA (BYOK via `X-AI-Api-Key`, opt-in via `SECSENTINEL_AI_ENABLED`) | Autenticado + Anti-BOLA (Rate Limited `10/minute`) |
 | `GET` | `/api/v1/intel/status` | Exibe status e métricas do snapshot CISA KEV / FIRST EPSS (sem paths locais) | Autenticado |
 | `POST` | `/api/v1/intel/sync` | Enfileira sincronização imediata dos feeds oficiais (também agendada via Celery Beat) | RBAC: `ADMIN` (`202 Accepted`, Rate Limited `5/minute`) |
